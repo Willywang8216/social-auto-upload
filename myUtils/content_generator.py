@@ -726,6 +726,20 @@ def parse_llm_response(raw_content: str, platform: str) -> dict:
 
     if platform == "youtube":
         parsed = youtube_links.sanitize_draft(parsed)
+    # Fit the copy to the tightest ceiling the platform applies. Generation runs
+    # before the post's media is known, so Telegram copy was written against the
+    # 4096-character message limit and then rejected at admission as a
+    # 1024-character caption, which refuses to shorten approved copy.
+    from myUtils import text_limits
+
+    message = parsed.get("message")
+    if isinstance(message, str) and message.strip():
+        try:
+            parsed["message"] = text_limits.fit_generated_message(message, platform)
+        except ValueError:
+            # An unverifiable ceiling must not silently rewrite copy; let the
+            # ordinary validation path report it instead.
+            pass
     return parsed
 
 

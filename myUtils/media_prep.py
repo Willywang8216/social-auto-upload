@@ -289,6 +289,66 @@ def build_filters(meta: dict) -> str:
     return ",".join(parts)
 
 
+#: AAC is VBR, so allow the same encoder rounding the compliance gate allows
+#: around the 128 kbps the publishing profile targets.
+_MAX_AUDIO_BIT_RATE = 140_800
+
+
+def _reports(meta: dict, key: str) -> bool:
+    """Whether the probe actually reported ``key``.
+
+    Only judge what was measured. ``probe()`` always emits these keys for real
+    media, so an absent key means the dict came from a caller that did not probe
+    (tests, legacy rows); treating "unknown" as "non-conformant" would force a
+    pointless full re-encode.
+    """
+
+    value = meta.get(key)
+    return value is not None and str(value).strip() != ""
+
+
+def needs_normalisation(meta: dict) -> bool:
+    """True when a file's technical shape fails the publishing profile.
+
+    Only properties that the single-pass ``shrink()`` encode actually repairs
+    are listed; anything else would trigger an encode that changes nothing.
+    These mirror ``media_compliance.validation_errors``: without them a file
+    that is comfortably inside the size and dimension limits but has non-square
+    pixels, a non-High profile or a 256 kbps audio track skipped the pass
+    entirely and then failed admission - which is how targets end up blocked
+    with "Video needs preprocessing for telegram: H.264/yuv420p, H.264 High
+    profile, square pixels".
+    """
+
+    if _reports(meta, "codec") and str(meta["codec"]).lower() != "h264":
+        return True
+    if _reports(meta, "pix_fmt") and str(meta["pix_fmt"]).lower() != "yuv420p":
+        return True
+    if _reports(meta, "profile") and str(meta["profile"]).lower() != "high":
+        return True
+    if (_reports(meta, "field_order")
+            and str(meta["field_order"]).lower() not in {"progressive", "unknown"}):
+        return True
+    # An absent SAR means ffprobe reported none, i.e. square.
+    if (_reports(meta, "sample_aspect_ratio")
+            and str(meta["sample_aspect_ratio"]) not in {"1:1", "1/1"}):
+        return True
+    if int(meta.get("rotation") or 0):
+        return True
+    if meta.get("has_audio"):
+        if _reports(meta, "audio_codec") and str(meta["audio_codec"]).lower() != "aac":
+            return True
+        if _reports(meta, "audio_profile") and str(meta["audio_profile"]).upper() != "LC":
+            return True
+        if int(meta.get("audio_bit_rate") or 0) > _MAX_AUDIO_BIT_RATE:
+            return True
+        if _reports(meta, "audio_channels") and not 1 <= int(meta["audio_channels"]) <= 2:
+            return True
+        if int(meta.get("audio_sample_rate") or 0) > 48_000:
+            return True
+    return False
+
+
 def should_shrink(
     meta: dict,
     threshold_mb: float | None = None,
@@ -297,11 +357,12 @@ def should_shrink(
 ) -> bool:
     """Decide whether ``meta`` needs an ffmpeg pass before upload.
 
-    True when the file exceeds the size trigger, or when any dimension or the
-    frame rate exceed the publishing profile. The size trigger is the strictest
-    cap among ``platforms`` — see ``resolve_size_limit_mb`` — so a Bluesky-bound
-    file is held to 300 MB while a YouTube-only one is not size-checked at all.
-    Pass ``threshold_mb`` to override the trigger outright.
+    True when the file exceeds the size trigger, when any dimension or the
+    frame rate exceed the publishing profile, or when its technical shape fails
+    that profile (see :func:`needs_normalisation`). The size trigger is the
+    strictest cap among ``platforms`` — see ``resolve_size_limit_mb`` — so a
+    Bluesky-bound file is held to 300 MB while a YouTube-only one is not
+    size-checked at all. Pass ``threshold_mb`` to override the trigger outright.
     """
     if threshold_mb is None:
         threshold_mb = resolve_size_limit_mb(platforms)
@@ -309,7 +370,8 @@ def should_shrink(
     height = int(meta.get("height") or 0)
     fps = float(meta.get("fps") or 0)
     return (
-        size_mb_decimal(meta) > float(threshold_mb)
+        needs_normalisation(meta)
+        or size_mb_decimal(meta) > float(threshold_mb)
         or width > TARGET_W
         or height > TARGET_H
         or fps > MAX_FPS
@@ -368,10 +430,16 @@ def shrink(
         str(int(crf)),
         "-preset",
         "medium",
+        # Pin the profile the compliance gate requires rather than trusting the
+        # encoder default - libx264 chooses High only when the input allows it.
+        "-profile:v",
+        "high",
         "-pix_fmt",
         "yuv420p",
         "-c:a",
         "aac",
+        "-profile:a",
+        "aac_low",
         "-b:a",
         "128k",
         "-ac",

@@ -250,3 +250,42 @@ def preserves_approved_text(payload: dict) -> bool:
     return (payload.get("_preserveApprovedText") is True
             or payload.get("strictTextLimits") is True
             or bool(payload.get("recoveryGeneration") or payload.get("recovery_generation")))
+
+
+def strictest_message_limit(platform: str) -> int | None:
+    """The tightest ceiling the platform applies to post copy.
+
+    Telegram is the only platform here with two: a 4096-character *message* and
+    a 1024-character *caption* once media is attached.
+    """
+
+    limits: list[int] = []
+    for field in ("message", "caption"):
+        try:
+            limit, _unit = field_limit(platform, field)
+        except ValueError:
+            continue
+        if limit is not None:
+            limits.append(int(limit))
+    return min(limits) if limits else None
+
+
+def fit_generated_message(message: str, platform: str) -> str:
+    """Truncate a *freshly generated* message to the platform's tightest limit.
+
+    Generation runs before the post's media is known, so Telegram copy was
+    written against the 4096-character message limit and then rejected at
+    admission as a 1024-character caption - which refuses to shorten *approved*
+    copy, leaving targets blocked with "telegram caption is 1958 characters;
+    limit is 1024". Writing to the tighter ceiling means the copy publishes
+    whether or not media ends up attached.
+
+    Shortening is allowed here and only here: this is ordinary draft creation,
+    the case ``truncate_message`` documents, never recovery of approved text.
+    """
+
+    text = _text(message)
+    limit = strictest_message_limit(platform)
+    if limit is None:
+        return text
+    return truncate_message(text, platform, field="message", max_length=limit)
