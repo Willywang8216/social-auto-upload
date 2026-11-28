@@ -127,12 +127,14 @@ class NotionAccessor:
                 body["start_cursor"] = cursor
             page = self._request("POST", f"/databases/{db_id}/query", body)
             for result in page.get("results", []):
+                properties = result.get("properties") or {}
                 rows.append({
                     "page_id": result.get("id"),
-                    "title": _extract_title(result.get("properties") or {}),
-                    "content": _extract_body(result.get("properties") or {}),
+                    "title": _extract_title(properties),
+                    "content": _extract_body(properties),
                     "publish_status": FINISHED_UNPUBLISHED,
                     "url": result.get("url"),
+                    **_extract_fields(properties),
                 })
             if not page.get("has_more"):
                 break
@@ -174,3 +176,62 @@ def _extract_body(properties: dict) -> str:
             if text.strip():
                 return text
     return ""
+
+
+#: ``Types`` values that hold operator scaffolding, never reader-facing
+#: content: prompt libraries and Notion site configuration.
+SKIP_TYPES = frozenset({"prompts", "site settings"})
+
+
+def _plain(spec: dict, key: str) -> str:
+    return "".join(part.get("plain_text", "") for part in spec.get(key) or [])
+
+
+def _select_name(spec: dict) -> str:
+    name = spec.get(spec.get("type") or "select")
+    if isinstance(name, dict):
+        return str(name.get("name") or "")
+    return ""
+
+
+def _file_url(spec: dict) -> str:
+    """First usable URL of a Notion ``files`` property.
+
+    Hosted uploads carry ``file.url`` and external links carry ``external.url``;
+    Notion expires the former, so it is fetched at read time rather than cached.
+    """
+
+    for item in spec.get("files") or []:
+        if not isinstance(item, dict):
+            continue
+        for key in ("file", "external"):
+            url = (item.get(key) or {}).get("url")
+            if isinstance(url, str) and url.strip():
+                return url.strip()
+    return ""
+
+
+def _extract_fields(properties: dict) -> dict:
+    """Everything the scheduler needs beyond title and body.
+
+    ``Film order`` is the series position the operator already maintains and
+    ``Featureimg`` is the thumbnail Notion already stores. Neither was read, so
+    episodes could be scheduled out of order and a video never inherited the
+    thumbnail the operator picked for it.
+    """
+
+    order = (properties.get("Film order") or {}).get("number")
+    return {
+        "film_order": int(order) if isinstance(order, (int, float)) and not isinstance(order, bool) else None,
+        "featureimg": _file_url(properties.get("Featureimg") or {}),
+        "types": _select_name(properties.get("Types") or {}),
+        "category": _select_name(properties.get("Category") or {}),
+        "keyword": _plain(properties.get("keyword") or {}, "rich_text"),
+        "meta": _plain(properties.get("meta") or {}, "rich_text"),
+    }
+
+
+def is_publishable(row: dict) -> bool:
+    """False for rows the scheduler must never publish (prompts, site settings)."""
+
+    return str(row.get("types") or "").strip().lower() not in SKIP_TYPES

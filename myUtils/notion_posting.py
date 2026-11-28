@@ -16,6 +16,8 @@ from __future__ import annotations
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 
+from myUtils import notion_ordering
+
 # Publishing window: 21:00 Asia/Taipei == 13:00Z, matching the existing
 # NW/SW batch slots so blog posts land in the same daily window as the
 # short-form content.
@@ -131,6 +133,14 @@ def select_rows_to_schedule(
             profile_id=profile_id,
             scheduled_at=candidate.isoformat(timespec="seconds"),
         ))
+    # A series must never publish out of order. Rows carry the operator's own
+    # ``Film order``; checking the batch we just scheduled is the only set whose
+    # relative order this call actually decides.
+    slot_time = {slot.page_id: slot.scheduled_at for slot in slots}
+    notion_ordering.assert_chronological([
+        {**row, "scheduled_at": slot_time.get(str(row.get("page_id") or ""), "")}
+        for row in rows
+    ])
     return slots
 
 
