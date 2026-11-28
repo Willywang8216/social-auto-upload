@@ -7,7 +7,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 
-from myUtils import meta_auth, prepared_publishers as publishers, threads_auth, token_state
+from myUtils import meta_auth, prepared_publishers as publishers, token_state
 
 SUPPORTED_PLATFORMS = frozenset({"facebook", "instagram", "threads"})
 
@@ -129,20 +129,69 @@ def meta_capabilities(config, *, platform, expected_id, token, http):
     return {"capabilities": capabilities, "expires_at": expiry}
 
 
+THREADS_REQUIRED_SCOPES = frozenset({"threads_basic", "threads_content_publish"})
+
+
+def _threads_scopes(config):
+    """The scope set the OAuth exchange recorded for this exact token.
+
+    ``graph.threads.net/debug_token`` is the documented Threads introspection
+    endpoint, but it answers HTTP 400 / code 190 ("Invalid OAuth access token -
+    Cannot parse access token") for the configured app pair, for a deliberately
+    wrong secret, for a garbage ``input_token`` and for a second freshly issued
+    app pair alike, while the same user token answers 200 on ``/me``. A probe
+    that cannot tell a good grant from a bad one must never decide publishing,
+    so the grant comes from the exchange that produced the token. Identity is
+    still read live, and a missing record fails closed.
+    """
+    raw = config.get("scope")
+    values = raw.split() if isinstance(raw, str) else list(raw) if isinstance(raw, list) else None
+    if values is None:
+        raise ValueError("Current Threads publishing scopes are unverified")
+    granted = {str(value).strip() for value in values if str(value).strip()}
+    if not granted:
+        raise ValueError("Current Threads publishing scopes are unverified")
+    return granted
+
+
+def _threads_expiry(config):
+    """The token deadline the OAuth exchange recorded, as UTC ISO text."""
+    mode = str(config.get("accessTokenExpiryMode") or "").strip().lower()
+    raw = config.get("accessTokenExpiresAt")
+    if not raw:
+        if mode == "never":
+            return None
+        raise ValueError("Current Threads token expiry is unverified")
+    try:
+        deadline = datetime.fromisoformat(str(raw).strip())
+    except (TypeError, ValueError) as exc:
+        raise ValueError("Current Threads token expiry is invalid") from exc
+    if deadline.tzinfo is None:
+        deadline = deadline.replace(tzinfo=timezone.utc)
+    if deadline <= token_state.utc_now():
+        raise ValueError("Current Threads token has expired")
+    return deadline.isoformat()
+
+
 def threads_capabilities(config, *, expected_id, token, http):
-    app_id = threads_auth._required_env(threads_auth.CLIENT_ID_ENV)
-    app_secret = threads_auth._required_env(threads_auth.CLIENT_SECRET_ENV)
-    body = _get(http, "https://graph.threads.net/debug_token", params={
-        "input_token": token, "access_token": f"{app_id}|{app_secret}"})
-    grant = body.get("data")
-    if not isinstance(grant, dict):
-        raise ValueError("Current Threads publishing grant is unverified")
-    expiry = _grant_expiry(grant)
-    if str(grant.get("app_id") or "") != app_id or str(grant.get("user_id") or "") != expected_id:
-        raise ValueError("Threads token audience or exact identity differs from selected destination")
-    if not {"threads_basic", "threads_content_publish"} <= _scopes(grant.get("scopes")):
-        raise ValueError("Current Threads token lacks required publishing scopes")
-    user = _get(http, f"{publishers.THREADS_GRAPH_ROOT}/me", params={"fields": "id", "access_token": token})
+    """Live exact identity plus the publishing grant recorded at exchange time.
+
+    Never a name lookup: ``/me`` proves whom the token belongs to, and the
+    recorded scope/expiry must agree with the selected destination. Anything
+    missing raises, so the caller turns it into a configuration block instead
+    of publishing (or blocking) on unusable evidence.
+    """
+    user = _get(http, f"{publishers.THREADS_GRAPH_ROOT}/me", params={
+        "fields": "id,username", "access_token": token})
     if user.get("id") != expected_id:
         raise ValueError("Verified Threads identity differs from selected destination")
+    recorded = str(config.get("threadUserId") or config.get("userId") or "").strip()
+    if not recorded:
+        raise ValueError("Recorded Threads identity is unverified")
+    if recorded != str(expected_id):
+        raise ValueError("Threads token audience or exact identity differs from selected destination")
+    if not THREADS_REQUIRED_SCOPES <= _threads_scopes(config):
+        raise ValueError("Current Threads token lacks required publishing scopes")
+    expiry = _threads_expiry(config)
     return {"capabilities": ["text", "image", "carousel", "video"], "expires_at": expiry}
+

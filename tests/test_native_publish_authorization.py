@@ -61,7 +61,11 @@ def fixture(tmp_path, platform):
     config = {"accessToken": "mock-private-token", "accessTokenExpiresAt": (NOW + timedelta(days=1)).isoformat()}
     config.update({"pageId": "page-1"} if platform == "facebook" else
                   {"pageId": "page-1", "igUserId": "ig-1"} if platform == "instagram" else
-                  {"threadUserId": "threads-1"})
+                  {"threadUserId": "threads-1",
+                   # debug_token answers code 190 for every Threads input, so the
+                   # scopes recorded by the OAuth exchange are the grant evidence.
+                   "scope": "threads_basic threads_content_publish threads_delete",
+                   "accessTokenExpiryMode": "expiring"})
     account = profiles.add_account(profile.id, platform=platform, account_name="Fixture", config=config,
                                    auth_type="oauth", db_path=path)
     return path, profile, account
@@ -79,9 +83,13 @@ def grant(platform, **changes):
 
 
 def http_for(platform, introspection=None, identity=None):
-    payloads = [introspection or grant(platform)]
-    payloads.append(identity or ({"id": "threads-1"} if platform == "threads" else
-                                {"id": "page-1", "instagram_business_account": {"id": "ig-1"}}))
+    identity = identity or ({"id": "threads-1"} if platform == "threads" else
+                            {"id": "page-1", "instagram_business_account": {"id": "ig-1"}})
+    if platform == "threads":
+        # Identity is read live; the grant comes from the recorded exchange, so
+        # there is no introspection round trip to fake.
+        return HTTP(identity)
+    payloads = [introspection or grant(platform), identity]
     if platform == "instagram":
         payloads.append({"id": "ig-1"})
     return HTTP(*payloads)
@@ -102,7 +110,11 @@ def test_live_exact_grants_record_only_safe_capabilities_and_token_deadline(tmp_
     http = http_for(platform)
     result = verify(path, profile, account, http)
     assert result["ready"] and proof_count(path) == 1
-    assert result["expiresAt"] == (NOW + timedelta(seconds=60)).isoformat()
+    # The readiness proof is capped at DEFAULT_MAX_AGE_SECONDS; a longer token
+    # deadline never extends it, a shorter one still shortens it.
+    token_deadline = NOW + (timedelta(days=1) if platform == "threads" else timedelta(seconds=60))
+    cap = NOW + timedelta(seconds=publish_readiness.DEFAULT_MAX_AGE_SECONDS)
+    assert result["expiresAt"] == min(cap, token_deadline).isoformat()
     assert "first_comment" not in result["evidence"]["capabilities"]
     assert not http.payloads
     serialized = json.dumps(result)
@@ -112,7 +124,7 @@ def test_live_exact_grants_record_only_safe_capabilities_and_token_deadline(tmp_
         assert secret not in serialized
 
 
-@pytest.mark.parametrize("platform", ["facebook", "instagram", "threads"])
+@pytest.mark.parametrize("platform", ["facebook", "instagram"])
 @pytest.mark.parametrize("change", [
     {"is_valid": False}, {"is_valid": 1}, {"scopes": []}, {"scopes": ["read_only"]},
     {"expires_at": None}, {"expires_at": False}, {"expires_at": -1}, {"expires_at": 1},
@@ -127,7 +139,7 @@ def test_invalid_grants_never_write_ready(tmp_path, platform, change):
 
 @pytest.mark.parametrize("platform,change", [
     ("facebook", {"profile_id": "other-page"}), ("facebook", {"type": "USER"}),
-    ("instagram", {"profile_id": "other-page"}), ("threads", {"user_id": "other-user"}),
+    ("instagram", {"profile_id": "other-page"}),
     ("facebook", {"granular_scopes": [{"scope": "pages_manage_posts", "target_ids": ["other-page"]}]}),
     ("instagram", {"granular_scopes": [{"scope": "instagram_content_publish", "target_ids": ["other-page"]}]}),
 ])
@@ -172,7 +184,8 @@ def test_introspection_app_rotation_invalidates_proof_and_inflight_record(tmp_pa
         monkeypatch.setenv(key, "rotated-mid-read")
         return {"id": "threads-1"} if platform == "threads" else {"id": "page-1", "instagram_business_account": {"id": "ig-1"}}
     http = http_for(platform)
-    http.payloads[1] = rotating
+    # Threads reads identity live in one call; the Meta routes introspect first.
+    http.payloads[0 if platform == "threads" else 1] = rotating
     with pytest.raises(ValueError, match="configuration|credential"):
         verify(path, profile, account, http)
     assert proof_count(path) == 0
