@@ -914,3 +914,126 @@ def _transcribe_via_chat_once(
         raise RuntimeError(f"transcription refused by the gateway: {text[:120]}")
     language = declared_language or detect_language(text or title or "")
     return TranscriptionResult(text=text, payload=response_payload, language=language)
+
+
+def embed(
+    texts: Sequence[str],
+    *,
+    model: str | None = None,
+    api_base_url: str | None = None,
+    api_key: str | None = None,
+    timeout: int = 60,
+) -> list[list[float]]:
+    """Embed ``texts`` through the OpenAI-compatible ``/v1/embeddings`` route.
+
+    Used by the knowledge index (``myUtils.knowledge_index``) so long-form
+    history can be retrieved semantically instead of by keyword. Returns one
+    float vector per input, **in the same order** - the caller zips them back
+    against its chunks, so a short or reordered answer is treated as a failure
+    rather than being aligned by guesswork (that would attach a vector to the
+    wrong text and poison retrieval silently).
+
+    Endpoint handling mirrors :func:`generate_chat_completion`: an explicit
+    ``api_base_url``/``api_key`` is used alone, otherwise the ``SAU_LLM_POOL``
+    rotation is walked until one endpoint answers, each failure logged by base
+    URL only (never the key). The model is ``model`` or
+    ``SAU_LLM_EMBEDDING_MODEL`` or ``text-embedding-3-small``; the pool's own
+    ``model`` field is deliberately ignored because it names a *chat* model and
+    embedding it does not work.
+
+    Anthropic-protocol pool entries are skipped: the Messages API has no
+    embeddings route. HTTP 429 is honoured like every other call in this module
+    (bounded wait, clock pushed forward, then the next endpoint).
+
+    Raises ``ValueError`` for an empty text (the gateway answers 400 and the
+    real cause would be invisible) and ``RuntimeError`` with a short,
+    non-secret message when nothing is configured or every endpoint fails.
+    """
+    items = [text if isinstance(text, str) else str(text) for text in (texts or [])]
+    if not items:
+        return []
+    if any(not item.strip() for item in items):
+        raise ValueError("embed() received an empty or whitespace-only text")
+
+    resolved_model = (
+        model or os.environ.get("SAU_LLM_EMBEDDING_MODEL") or "text-embedding-3-small"
+    ).strip()
+    if requests is None:
+        raise RuntimeError("requests is required for embeddings")
+    endpoints = _resolve_endpoints(api_base_url, api_key, resolved_model)
+
+    def _parse(payload) -> list[list[float]] | None:
+        """``data[].embedding`` in input order, or None when the reply is unusable."""
+        data = payload.get("data") if isinstance(payload, dict) else None
+        if not isinstance(data, list) or len(data) != len(items):
+            return None
+        vectors: list[list[float]] = []
+        for item in data:
+            embedding = item.get("embedding") if isinstance(item, dict) else None
+            if not isinstance(embedding, list) or not embedding:
+                return None
+            try:
+                vectors.append([float(value) for value in embedding])
+            except (TypeError, ValueError):
+                return None
+        return vectors
+
+    http = requests.Session()
+    last_error: Exception | None = None
+    total = len(endpoints)
+    for index, entry in enumerate(endpoints):
+        try:
+            base_url = _normalise_api_base_url(entry.get("base_url"))
+            resolved_api_key = _resolve_api_key(entry.get("api_key"))
+            if entry.get("protocol") == "anthropic":
+                raise RuntimeError("this endpoint speaks the Anthropic Messages API only")
+            headers = {**_headers(resolved_api_key), "Content-Type": "application/json"}
+            extra_headers = entry.get("headers")
+            if isinstance(extra_headers, dict):
+                headers.update({str(k): str(v) for k, v in extra_headers.items()})
+            _pace_request()
+            response = http.post(
+                f"{base_url}/embeddings",
+                headers=headers,
+                json={"model": resolved_model, "input": items},
+                timeout=timeout,
+            )
+            if int(getattr(response, "status_code", 0) or 0) == 429:
+                wait = _retry_after_seconds(response)
+                _note_rate_limit(wait)
+                if wait > 0:
+                    time.sleep(wait)
+                last_error = RuntimeError(
+                    f"rate limited (HTTP 429) by {base_url}; waited {wait:.1f}s"
+                )
+                continue
+            if int(getattr(response, "status_code", 0) or 0) in (404, 405):
+                # No embeddings route on this gateway (a chat-only proxy).
+                raise RuntimeError(f"no /v1/embeddings route on {base_url}")
+            response.raise_for_status()
+            vectors = _parse(response.json())
+            if vectors is None:
+                raise RuntimeError(
+                    f"unusable embeddings response from {base_url} "
+                    f"(expected {len(items)} vectors)"
+                )
+            return vectors
+        except Exception as exc:  # noqa: BLE001 - rotate to the next endpoint on any failure
+            last_error = exc
+            # Log without the API key: the base URL is not a secret, the key is.
+            logger.warning(
+                "Embedding endpoint %d/%d (%s) failed: %s: %s",
+                index + 1,
+                total,
+                entry.get("base_url") or "<unset>",
+                type(exc).__name__,
+                str(exc)[:200],
+            )
+            continue
+
+    if last_error is None:
+        raise RuntimeError("No LLM endpoint configured for embeddings")
+    raise RuntimeError(
+        f"embedding request failed on every configured endpoint "
+        f"({type(last_error).__name__}): {str(last_error)[:200]}"
+    )

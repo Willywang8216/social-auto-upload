@@ -1,0 +1,318 @@
+#!/usr/bin/env python3
+"""Index the Notion long-form history into the semantic index.
+
+The publish pipeline currently writes every caption from scratch, so a new
+Teaching/NW/SW piece repeats what the operator already published last month —
+or contradicts it. This script fills ``content_index`` (see
+``myUtils/knowledge_index.py``) from the Notion databases so a later commit can
+retrieve the closest past passages before writing.
+
+Dry-run by default, because embedding costs money and a wrong ``--profile``
+would put one brand's copy into another brand's slice:
+
+    python scripts/index_notion_history.py --profile teaching
+    python scripts/index_notion_history.py --profile teaching --apply --batch 32
+    python scripts/index_notion_history.py --profile nw --lang en --limit 20 --apply
+
+Reads ``NOTION_TOKEN`` (or ``NOTION_TOKEN_FILE``) through
+``tools/notion/accessors.py`` — the token is never printed, and an error message
+is redacted before it reaches the terminal.
+
+Exit codes: ``0`` indexed (or, in dry-run, would index), ``2`` nothing to do,
+``1`` any failure.
+"""
+
+from __future__ import annotations
+
+import argparse
+import os
+import re
+import sqlite3
+import sys
+from pathlib import Path
+
+REPO = Path(__file__).resolve().parent.parent
+if str(REPO) not in sys.path:
+    sys.path.insert(0, str(REPO))
+
+from myUtils import content_language  # noqa: E402
+from myUtils import knowledge_index  # noqa: E402
+from myUtils import llm_client  # noqa: E402
+from myUtils import notion_posting  # noqa: E402
+from tools.notion import accessors  # noqa: E402
+
+#: The two databases the scheduler already knows about. Teaching has no constant
+#: in ``notion_posting`` yet, so its id comes from the environment rather than
+#: being guessed (indexing the wrong database would write another brand's rows
+#: under ``profile="teaching"``, which is exactly the leak the scope column
+#: exists to prevent).
+PROFILE_DB_IDS = {
+    "nw": notion_posting.NW_DB_ID,
+    "sw": notion_posting.SW_DB_ID,
+}
+TEACHING_DB_ID_ENV = "NOTION_TEACHING_DB_ID"
+TEACHING_DB_ID_ENV_ALIASES = (TEACHING_DB_ID_ENV, "SAU_TEACHING_NOTION_DB_ID")
+
+#: Kept in sync with ``llm_client.embed``'s resolution order so the ``model``
+#: column records the model whose vectors are actually stored.
+EMBEDDING_MODEL_ENV = "SAU_LLM_EMBEDDING_MODEL"
+DEFAULT_EMBEDDING_MODEL = "text-embedding-3-small"
+
+#: Characters of a title shown in the plan table.
+TITLE_WIDTH = 58
+#: Rows printed before the table is truncated (the totals are always printed).
+MAX_TABLE_ROWS = 40
+
+#: ``secret_…`` / ``ntn_…`` (Notion) and ``sk-…`` (the LLM gateway). Whatever
+#: lands in an exception message, none of these reach the terminal.
+_SECRET_RE = re.compile(r"(?:secret_|ntn_|sk-)[A-Za-z0-9_\-]{10,}")
+
+
+def _redact(value) -> str:
+    text = _SECRET_RE.sub("<redacted>", str(value))
+    return " ".join(text.split())[:400]
+
+
+# ---------------------------------------------------------------------------
+# configuration
+# ---------------------------------------------------------------------------
+def _db_id(profile: str) -> str:
+    """The Notion database id for ``profile``, or a clear error."""
+    if profile in PROFILE_DB_IDS:
+        return PROFILE_DB_IDS[profile]
+    for name in TEACHING_DB_ID_ENV_ALIASES:
+        value = (os.environ.get(name) or "").strip()
+        if value:
+            return value
+    raise RuntimeError(
+        f"no Notion database id for the {profile!r} profile; set {TEACHING_DB_ID_ENV}"
+    )
+
+
+def _resolve_db_path(value: str | None) -> Path:
+    """``--db-path`` > ``SAU_DB_PATH`` > the project default."""
+    if value:
+        return Path(value).expanduser()
+    try:
+        from utils.conf_defaults import default_db_path
+    except ImportError:  # pragma: no cover - only without the repo on the path
+        return REPO / "db" / "database.db"
+    return Path(default_db_path())
+
+
+def _embedding_model() -> str:
+    return (os.environ.get(EMBEDDING_MODEL_ENV) or DEFAULT_EMBEDDING_MODEL).strip()
+
+
+def _row_lang(requested: str | None, text: str) -> str:
+    """``--lang`` when given, else the row's own language (``en`` / ``zh-Hant``).
+
+    Uses :mod:`myUtils.content_language` rather than a second detector: the
+    index slice has to use the same language tokens the accounts do, or a
+    Chinese account can never match a ``zh-Hant`` chunk.
+    """
+    if requested and requested != "auto":
+        return requested
+    return "zh-Hant" if content_language.classify_text(text) == "zh" else "en"
+
+
+# ---------------------------------------------------------------------------
+# rows
+# ---------------------------------------------------------------------------
+def _row_text(row: dict) -> str:
+    """The row body to index.
+
+    ``NotionAccessor.fetch_pending_rows`` returns the first non-publish
+    ``rich_text`` property as ``content``; rows whose body lives only in the
+    page blocks come back empty and are reported as skipped rather than indexed
+    as an empty document.
+    """
+    return str(row.get("content") or "").strip()
+
+
+def _row_title(row: dict) -> str:
+    return str(row.get("title") or row.get("page_id") or "").strip()
+
+
+def _fetch_rows(db_id: str, limit: int) -> tuple[list[dict], int]:
+    """Publishable rows from the database, plus the count of scaffolding skipped."""
+    accessor = accessors.NotionAccessor()
+    kept: list[dict] = []
+    skipped = 0
+    for row in accessor.fetch_pending_rows(db_id):
+        if limit and len(kept) >= limit:
+            break
+        if not accessors.is_publishable(row):
+            # Prompts / site settings: operator scaffolding, never content.
+            skipped += 1
+            continue
+        kept.append(row)
+    return kept, skipped
+
+
+def _plan(rows: list[dict], requested_lang: str | None) -> tuple[list[tuple], int]:
+    """``[(row, text, chunks, lang)]`` for the rows that have something to index."""
+    planned: list[tuple] = []
+    empty = 0
+    for row in rows:
+        text = _row_text(row)
+        chunks = knowledge_index.chunk_text(text)
+        if not chunks:
+            empty += 1
+            continue
+        planned.append((row, text, chunks, _row_lang(requested_lang, text)))
+    return planned, empty
+
+
+# ---------------------------------------------------------------------------
+# output
+# ---------------------------------------------------------------------------
+def _print_plan(planned: list[tuple], *, profile: str, db_path: Path,
+                skipped: int, empty: int) -> None:
+    total_chunks = sum(len(chunks) for _row, _text, chunks, _lang in planned)
+    print(f"profile={profile}  db={db_path}")
+    print("dry-run: nothing written (use --apply to embed and index)")
+    print(f"{'chunks':>6}  {'profile':<9}  {'lang':<8}  title")
+    for row, _text, chunks, lang in planned[:MAX_TABLE_ROWS]:
+        print(f"{len(chunks):>6}  {profile:<9}  {lang:<8}  {_row_title(row)[:TITLE_WIDTH]}")
+    if len(planned) > MAX_TABLE_ROWS:
+        print(f"{'':>6}  ... {len(planned) - MAX_TABLE_ROWS} more rows not shown")
+    print(
+        f"total: {len(planned)} pages, {total_chunks} chunks; "
+        f"skipped {skipped} non-publishable, {empty} empty"
+    )
+
+
+# ---------------------------------------------------------------------------
+# write
+# ---------------------------------------------------------------------------
+def _write(planned: list[tuple], *, args, db_path: Path) -> int:
+    """Embed every chunk and upsert each page (one transaction per page)."""
+    model = _embedding_model()
+    conn = sqlite3.connect(str(db_path))
+    written = 0
+    pages = 0
+    try:
+        knowledge_index.ensure_schema(conn)
+        for row, text, chunks, lang in planned:
+            page_id = str(row.get("page_id") or "")
+            if not page_id:
+                print("warning: skipping a row without a page_id", file=sys.stderr)
+                continue
+            vectors: list[list[float]] = []
+            for start in range(0, len(chunks), args.batch):
+                vectors.extend(llm_client.embed(chunks[start:start + args.batch], model=model))
+            if len(vectors) != len(chunks):
+                # Never let upsert_document(zip()) pair a vector with the wrong
+                # text: the mismatch is an upstream bug, not something to pad.
+                raise RuntimeError(
+                    f"embedding count mismatch for {page_id}: "
+                    f"{len(chunks)} chunks vs {len(vectors)} vectors"
+                )
+            written += knowledge_index.upsert_document(
+                conn,
+                page_id=page_id,
+                profile=args.profile,
+                lang=lang,
+                title=_row_title(row),
+                url=row.get("url"),
+                published_at=row.get("published_at"),
+                summary=knowledge_index.core_claim_summary(text, limit=40),
+                chunks=chunks,
+                vectors=vectors,
+                model=model,
+            )
+            pages += 1
+            print(f"{len(chunks):>6} chunks  {lang:<8}  {_row_title(row)[:TITLE_WIDTH]}")
+    finally:
+        conn.close()
+    print(f"indexed {written} chunks from {pages} pages into {db_path} (model {model})")
+    return 0
+
+
+# ---------------------------------------------------------------------------
+# cli
+# ---------------------------------------------------------------------------
+def _parse_args(argv=None) -> argparse.Namespace:
+    parser = argparse.ArgumentParser(
+        description=(
+            "Build the semantic index from the Notion long-form databases. "
+            "Dry-run unless --apply is given."
+        ),
+    )
+    parser.add_argument(
+        "--profile",
+        required=True,
+        choices=("nw", "sw", "teaching"),
+        help="which brand the rows belong to (the index's isolation key)",
+    )
+    parser.add_argument(
+        "--lang",
+        default="auto",
+        choices=("auto", "en", "zh-Hant"),
+        help="language of the rows; 'auto' detects it per row (default: auto)",
+    )
+    parser.add_argument(
+        "--db-path",
+        default=None,
+        help="SQLite database (default: $SAU_DB_PATH or db/database.db)",
+    )
+    parser.add_argument(
+        "--limit",
+        type=int,
+        default=0,
+        help="index at most N publishable rows (0 = all, default: 0)",
+    )
+    parser.add_argument(
+        "--apply",
+        action="store_true",
+        help="embed and write; without it the script only prints what it would do",
+    )
+    parser.add_argument(
+        "--batch",
+        type=int,
+        default=32,
+        help="chunks per embedding request (default: 32)",
+    )
+    args = parser.parse_args(argv)
+    if args.batch < 1:
+        parser.error("--batch must be at least 1")
+    if args.limit < 0:
+        parser.error("--limit must be 0 or more")
+    return args
+
+
+def _run(args: argparse.Namespace) -> int:
+    db_id = _db_id(args.profile)
+    db_path = _resolve_db_path(args.db_path)
+    rows, skipped = _fetch_rows(db_id, args.limit)
+    if not rows:
+        print(f"nothing to index: no publishable rows in the {args.profile} database")
+        return 2
+    planned, empty = _plan(rows, args.lang)
+    if not planned:
+        print(
+            f"nothing to index: {len(rows)} publishable rows but all have an empty "
+            f"content property"
+        )
+        return 2
+    if not args.apply:
+        _print_plan(planned, profile=args.profile, db_path=db_path,
+                    skipped=skipped, empty=empty)
+        return 0
+    return _write(planned, args=args, db_path=db_path)
+
+
+def main(argv=None) -> int:
+    args = _parse_args(argv)
+    try:
+        return _run(args)
+    except KeyboardInterrupt:  # pragma: no cover - operator interrupt
+        raise
+    except Exception as exc:  # noqa: BLE001 - the CLI reports, it does not traceback
+        print(f"error: {_redact(exc)}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
