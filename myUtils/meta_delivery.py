@@ -45,7 +45,7 @@ def finish_container(http, *, platform: str, user_id: str, access_token: str,
         return complete(prior.get("media_id"))
     try:
         status = "FINISHED" if ready and (new_container or prior.get("stage") == "container") else publishers._wait_for_container_status(
-            http, container_id, access_token, platform=platform, timeout=30)
+            http, container_id, access_token, platform=platform, timeout=180)
     except delivery.LeaseLost:
         raise
     except publishers.PreparedPublishError as exc:
