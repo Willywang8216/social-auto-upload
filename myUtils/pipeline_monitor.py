@@ -141,12 +141,15 @@ def _check_overdue(conn: sqlite3.Connection, overdue_min: int) -> list[str]:
     return _publishing_problems(snapshot).get("overdue", [])
 
 
-def _check_disk(path: Path, *, warn_pct: float = 85.0, crit_pct: float = 92.0) -> list[str]:
+def _check_disk(path: Path, *, warn_pct: float = 75.0, crit_pct: float = 85.0) -> list[str]:
     """Warn before the disk fills: a full disk breaks publishing *silently*.
 
-    On 2026-10-21 the box hit 99% (Docker build cache + a dozen service images)
-    and nobody knew until an agent happened to look. SQLite writes fail, ffmpeg
-    writes fail, and the failures look like unrelated bugs.
+    On 2026-10-21 the box hit 99% (Docker build cache + service images) and
+    nobody knew until an agent happened to look. It happened again on 2026-11-19
+    and 2026-11-28: the worker logged ``database or disk is full`` (SQLITE_FULL)
+    and the inbox watcher died with ``[Errno 28] No space left on device``, which
+    stopped publishing for six days while this check - warning only from 85% -
+    stayed quiet. Thresholds are therefore 75% warn / 85% critical.
     """
     try:
         if hasattr(os, "statvfs"):
@@ -169,6 +172,67 @@ def _check_disk(path: Path, *, warn_pct: float = 85.0, crit_pct: float = 92.0) -
     if used_pct >= warn_pct:
         return [f"disk {used_pct:.0f}% full ({free/1e9:.1f} GB free) — prune Docker build cache"]
     return []
+
+
+#: Worker log lines that mean the host refused a write. Scanned from the live
+#: log so a transient ENOSPC that already healed still gets reported inside the
+#: window - which is exactly why the 2026-11 outage stayed invisible: the disk
+#: read healthy again long before anyone looked.
+_STORAGE_ERROR_MARKERS: tuple[str, ...] = (
+    "database or disk is full",
+    "no space left on device",
+    "disk quota exceeded",
+)
+#: ``2026-11-28 11:06:43.263 | ERROR | ...`` and the ``T`` variant.
+_LOG_STAMP = re.compile(r"^(\d{4}-\d{2}-\d{2})[ T](\d{2}:\d{2}:\d{2})")
+
+
+def _check_storage_errors(repo: Path, *, minutes: int = 180) -> list[str]:
+    """Recent host write failures from the worker log, even if space came back.
+
+    A full disk stops the worker (SQLITE_FULL) *and* the inbox watcher
+    (``Errno 28``), then heals by itself once something frees space. By the time
+    a percentage-based disk check runs, the evidence is only in the log. This
+    reports the newest occurrence per marker inside the window.
+    """
+
+    log_path = repo / "logs" / "worker.log"
+    window = max(1, int(minutes))
+    cutoff = _now() - timedelta(minutes=window)
+    if not log_path.exists():
+        # A fresh checkout has no worker log; that is not a storage failure.
+        return []
+    newest: dict[str, str] = {}
+    try:
+        with log_path.open("rb") as handle:
+            # Only the tail can hold the window, and a corrupted/interleaved log
+            # must never be read whole into memory.
+            handle.seek(0, os.SEEK_END)
+            size = handle.tell()
+            handle.seek(max(0, size - 2_000_000))
+            text = handle.read().decode("utf-8", "replace")
+    except OSError as exc:
+        return [safe_text(f"cannot read worker log: {type(exc).__name__}: {exc}")]
+    for line in text.splitlines():
+        marker = next((m for m in _STORAGE_ERROR_MARKERS if m in line.lower()), None)
+        if marker is None:
+            continue
+        match = _LOG_STAMP.match(line)
+        if match is None:
+            continue
+        try:
+            stamp = datetime.fromisoformat(f"{match.group(1)}T{match.group(2)}")
+        except ValueError:
+            continue
+        if stamp < cutoff:
+            continue
+        newest[marker] = stamp.isoformat(sep=" ", timespec="seconds")
+    if not newest:
+        return []
+    detail = "; ".join(f"{marker} @ {when}" for marker, when in sorted(newest.items()))
+    return [safe_text(
+        f"host write failures in the last {window} min: {detail} - "
+        "free space and re-check df -h / and docker system df", 400)]
 
 
 def _check_stt(*, timeout: float = 60.0) -> list[str]:
@@ -382,6 +446,12 @@ def collect_problems(db: Path, repo: Path, inbox: Path, *, overdue_min: int = 45
     disk = _check_disk(repo)
     if disk:
         problems["disk"] = disk
+    # A disk-full episode heals itself, so the percentage check above can read
+    # healthy while publishing has already been down for hours. The log is the
+    # only remaining evidence, so surface it in the same area.
+    storage = _check_storage_errors(repo)
+    if storage:
+        problems["disk"] = problems.get("disk", []) + storage
     stt = _check_stt()
     if stt:
         problems["stt"] = stt

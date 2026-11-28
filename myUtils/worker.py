@@ -178,6 +178,41 @@ def _scrub_secrets(text: str) -> str:
     return redact_text(cleaned)
 
 
+#: Substrings meaning the *host filesystem* refused a write, rather than a
+#: provider rejecting one publish. ``sqlite3`` raises SQLITE_FULL as "database
+#: or disk is full" (it also fires when a journal cannot be created), and every
+#: ffmpeg/rclone/PIL write surfaces errno 28. These are the only failures that
+#: make the whole worker unusable, so they must page the operator instead of
+#: scrolling past as one more retry.
+_DISK_EXHAUSTION_MARKERS: tuple[str, ...] = (
+    "database or disk is full",
+    "no space left on device",
+    "disk quota exceeded",
+    "errno 28",
+)
+
+
+def is_disk_exhaustion(exc: BaseException | str) -> bool:
+    """True when ``exc`` is the host running out of space, not a provider error."""
+    text = str(exc).lower()
+    return any(marker in text for marker in _DISK_EXHAUSTION_MARKERS)
+
+
+def disk_backoff_seconds(consecutive_failures: int) -> float:
+    """Bounded escalating wait after a disk-full tick.
+
+    Retrying every ~2 seconds was the old behaviour; on 2026-11-28 it produced
+    273 identical "database or disk is full" lines while the disk stayed full
+    and nothing alerted the operator. 60s -> 120s -> 240s -> 300s, then hold.
+    """
+
+    try:
+        count = max(1, int(consecutive_failures))
+    except (TypeError, ValueError):
+        count = 1
+    return float(min(300, 60 * (2 ** min(count - 1, 3))))
+
+
 def _ambiguous_transport_error(exc: BaseException) -> bool:
     text = f"{type(exc).__name__}: {exc}"
     return isinstance(exc, TimeoutError) or bool(re.search(
@@ -381,16 +416,61 @@ class PublishWorker:
         await self._finish_shutdown()
 
     async def run_forever(self) -> None:
-        """Long-running variant for a real worker process."""
+        """Long-running variant for a real worker process.
 
+        A disk-full tick is classified, alerted once per episode and backed off
+        exponentially instead of being retried every couple of seconds. Before
+        this, 2026-11-28 logged 273 identical "database or disk is full" lines
+        with no alert while publishing stopped for six days.
+        """
+
+        disk_failures = 0
         while not self._stop.is_set():
             try:
                 await self._tick()
             except Exception as exc:
-                _logger.error(f"worker tick failed; retrying safely: {_scrub_secrets(str(exc))}")
-                await asyncio.sleep(min(5.0, max(0.1, self._config.poll_interval)))
+                if is_disk_exhaustion(exc):
+                    disk_failures += 1
+                    delay = disk_backoff_seconds(disk_failures)
+                    _logger.error(
+                        "worker tick failed (disk_exhausted, attempt "
+                        f"{disk_failures}, retrying in {delay:.0f}s): "
+                        f"{_scrub_secrets(str(exc))}"
+                    )
+                    if disk_failures == 1:
+                        await self._alert_disk_exhaustion(exc)
+                else:
+                    _logger.error(
+                        f"worker tick failed; retrying safely: {_scrub_secrets(str(exc))}"
+                    )
+                    delay = min(5.0, max(0.1, self._config.poll_interval))
+                await asyncio.sleep(delay)
+                continue
+            if disk_failures:
+                _logger.info("worker recovered after a disk-full episode")
+                disk_failures = 0
             await asyncio.sleep(self._config.poll_interval)
         await self._finish_shutdown()
+
+    async def _alert_disk_exhaustion(self, exc: BaseException) -> None:
+        """Page the operator once per disk-full episode; never break the loop."""
+
+        try:
+            from myUtils import ops_alerts
+
+            await asyncio.to_thread(
+                ops_alerts.send_ops_alert,
+                subject="SAU: publish worker halted - disk full",
+                body=(
+                    "The publish worker cannot write to the host filesystem:\n"
+                    f"{_scrub_secrets(str(exc))}\n\n"
+                    "SQLite and ffmpeg writes fail until space is freed, so "
+                    "publishing is stopped. Run scripts/disk-reclaim.sh, then "
+                    "check `df -h /` and `docker system df`."
+                ),
+            )
+        except Exception:  # noqa: BLE001 - an alert must never stop the worker
+            _logger.warning("could not send the disk-exhausted alert")
 
     async def _finish_maintenance(self) -> None:
         task = self._maintenance_task
