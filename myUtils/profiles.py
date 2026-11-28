@@ -18,7 +18,7 @@ import json
 import re
 import sqlite3
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass, fields
+from dataclasses import asdict, dataclass, field, fields
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterable, Iterator, Sequence
@@ -122,6 +122,13 @@ class Profile:
     default_link: str = ""
     watermark_config_id: int | None = None
     google_sheet_folder_id: str = ""
+    # Per-variant brand identity. ``variant`` is 'nsfw' | 'sfw' | None; the
+    # brand surface lives in dedicated columns (not settings_json) so it can be
+    # queried, validated and seeded by scripts/seed_brand_watermarks.py.
+    variant: str | None = None
+    bio_links: list[dict] = field(default_factory=list)
+    brand_domain: str = ""
+    watermark_text: str = ""
 
     def to_dict(self) -> dict:
         return asdict(self)
@@ -180,9 +187,34 @@ _PROFILE_FIELDS = {f.name for f in fields(Profile)}
 _ACCOUNT_FIELDS = {f.name for f in fields(Account)}
 
 
+def _decode_bio_links(raw: object) -> list[dict]:
+    """Decode ``profiles.bio_links_json`` into a list.
+
+    A malformed JSON value (or a JSON value that is not an array) reads as an
+    empty list: a corrupt link-in-bio blob must not make the whole profile
+    unreadable. Missing/NULL also reads as ``[]`` so pre-migration rows and
+    freshly inserted defaults share one shape.
+    """
+    if raw in (None, ""):
+        return []
+    if isinstance(raw, (list, tuple)):
+        return list(raw)
+    try:
+        decoded = json.loads(raw)  # type: ignore[arg-type]
+    except (TypeError, ValueError):
+        return []
+    return list(decoded) if isinstance(decoded, list) else []
+
+
 def _row_to_profile(row: sqlite3.Row) -> Profile:
     payload = {key: row[key] for key in row.keys()}
     payload["settings"] = json.loads(payload.pop("settings_json", "{}") or "{}")
+    payload["bio_links"] = _decode_bio_links(payload.pop("bio_links_json", None))
+    # Pre-migration rows (or a writer that left NULLs) still produce the
+    # dataclass' plain ``str`` brand fields.
+    payload["variant"] = payload.get("variant") or None
+    payload["brand_domain"] = payload.get("brand_domain") or ""
+    payload["watermark_text"] = payload.get("watermark_text") or ""
     # Filter to declared fields so schema additions (e.g. workspace_id) don't
     # break construction — the tenancy columns are handled by the ORM layer.
     payload = {k: v for k, v in payload.items() if k in _PROFILE_FIELDS}
@@ -478,6 +510,9 @@ def update_profile(
         "default_language", "timezone", "system_prompt", "writing_style_prompt",
         "contact_details", "default_cta", "default_hashtags", "default_link",
         "watermark_config_id", "google_sheet_folder_id",
+        # Per-variant brand identity (migration 0029); ``bio_links`` is the
+        # decoded list and is persisted to ``bio_links_json`` below.
+        "variant", "bio_links", "brand_domain", "watermark_text",
     }
     current = get_profile(profile_id, workspace_id=workspace_id, db_path=db_path)
     next_name = current.name if name is None else name.strip()
@@ -489,10 +524,15 @@ def update_profile(
     # Build SET clause with extended fields
     set_parts = ["name = ?", "slug = ?", "description = ?", "settings_json = ?", "updated_at = ?"]
     values = [next_name, next_slug, next_description, json.dumps(next_settings or {}, ensure_ascii=False), now]
-    for field, value in extra_fields.items():
-        if field in _EXTENDED_FIELDS:
-            set_parts.append(f"{field} = ?")
-            values.append(value)
+    for field_name, value in extra_fields.items():
+        if field_name not in _EXTENDED_FIELDS:
+            continue
+        column = field_name
+        if field_name == "bio_links":
+            column = "bio_links_json"
+            value = json.dumps(value if isinstance(value, (list, dict)) else [], ensure_ascii=False)
+        set_parts.append(f"{column} = ?")
+        values.append(value)
     values.append(profile_id)
 
     with _connect(db_path) as conn:
