@@ -153,16 +153,59 @@ def accepts(content_language_value: str, tokens: set[str]) -> bool:
     return True
 
 
+def _row_audience_language(row: sqlite3.Row) -> str:
+    """The account's audience language, resolved exactly as the publisher does.
+
+    ``publish_services._account_audience_language`` falls back to the profile
+    default when the account itself declares nothing; reading the raw column
+    here meant those accounts were audited against an empty token set, which
+    ``accepts`` treats as "no filter". Both go through the shared resolver now.
+    """
+
+    try:
+        config = json.loads(row["account_config_json"] or "{}")
+    except (TypeError, ValueError):
+        config = {}
+    try:
+        settings = json.loads(row["profile_settings_json"] or "{}")
+    except (TypeError, ValueError):
+        settings = {}
+    return content_language_module.audience_language(
+        config,
+        profile_settings=settings,
+        profile_default_language=row["profile_default_language"] or "",
+    )
+
+
+def _has_profiles_table(conn: sqlite3.Connection) -> bool:
+    return conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='profiles'"
+    ).fetchone() is not None
+
+
 def _pending_rows(conn: sqlite3.Connection) -> list[sqlite3.Row]:
     conn.row_factory = sqlite3.Row
+    # A minimal or pre-profiles schema has no default to fall back to (the
+    # audit's own fixtures are such a schema). Selecting NULL there keeps the
+    # account's own value authoritative instead of failing the whole audit.
+    has_profiles = _has_profiles_table(conn)
+    profile_columns = (
+        "p.settings_json AS profile_settings_json, "
+        "p.default_language AS profile_default_language"
+        if has_profiles
+        else "NULL AS profile_settings_json, NULL AS profile_default_language"
+    )
+    profile_join = "LEFT JOIN profiles p ON p.id = a.profile_id" if has_profiles else ""
     return conn.execute(
-        """
+        f"""
         SELECT jt.id AS target_id, jt.schedule_at, cp.campaign_id,
                a.account_name, a.platform,
-               json_extract(a.config_json, '$.audience_language') AS audience_language
+               a.config_json AS account_config_json,
+               {profile_columns}
         FROM publish_job_targets jt
         JOIN campaign_posts cp ON cp.id = CAST(substr(jt.file_ref, 15) AS INTEGER)
         JOIN accounts a ON 'account:' || a.id = jt.account_ref
+        {profile_join}
         WHERE jt.status = 'pending'
         ORDER BY jt.schedule_at
         """
@@ -196,7 +239,7 @@ def pending_violations(conn: sqlite3.Connection) -> list[dict]:
         language, source = cache[campaign_id]
         if language not in {"zh", "en"}:
             continue
-        tokens = _account_tokens(row["audience_language"])
+        tokens = _account_tokens(_row_audience_language(row))
         if accepts(language, tokens):
             continue
         kinds = media_kinds(conn, campaign_id)

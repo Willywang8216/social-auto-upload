@@ -234,3 +234,34 @@ def resolve(
     if candidates:
         return candidates[0]
     return None, None
+
+
+def audience_language(
+    account_config,
+    *,
+    profile_settings=None,
+    profile_default_language="",
+) -> str:
+    """The language an account accepts, with the profile default as the fallback.
+
+    Two callers used to disagree about the same account:
+    :mod:`myUtils.routing_audit` read ``accounts.config_json.audience_language``
+    raw, while ``publish_services._account_audience_language`` fell back to the
+    profile's default. An account without an explicit value was therefore
+    audited against an empty token set - and ``routing_audit.accepts`` treats
+    empty as "no filter" - while the publisher wrote copy for the profile
+    default. One resolver is what makes "audit exactly what you enforce" true.
+
+    An explicit account value always wins, so a shared account that genuinely
+    serves both languages declares it itself (``"en,zh-Hant"``).
+    """
+
+    config = account_config if isinstance(account_config, dict) else {}
+    explicit = config.get("audience_language") or config.get("audienceLanguage")
+    if explicit is not None and str(explicit).strip():
+        return str(explicit).strip()
+    settings = profile_settings if isinstance(profile_settings, dict) else {}
+    fallback = settings.get("default_language") or settings.get("defaultLanguage")
+    if fallback is None or not str(fallback).strip():
+        fallback = profile_default_language
+    return str(fallback or "").strip()
