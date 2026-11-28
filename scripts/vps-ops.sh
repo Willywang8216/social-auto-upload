@@ -12,18 +12,64 @@ case "$JOB" in
 esac
 for tool in docker flock realpath; do command -v "$tool" >/dev/null; done
 OPS="$ROOT/ops/container-jobs"
-IMAGE="$(cat "$OPS/image-id.txt")"
-[[ "$IMAGE" =~ ^sha256:[0-9a-f]{64}$ ]]
-[[ "$(docker image inspect --format '{{index .Config.Labels "io.sau.operations-tools"}}' "$IMAGE")" == 1 ]]
-BASE="$(docker image inspect --format '{{index .Config.Labels "io.sau.runtime-image"}}' "$IMAGE")"
-# An operational overlay is bound to the existing production pair, not a
-# second publisher or an unapproved application/schema rollout.
-[[ "$BASE" == "$(docker inspect --format '{{.Image}}' social-auto-upload)" \
-   && "$BASE" == "$(docker inspect --format '{{.Image}}' social-auto-upload-worker)" ]]
 mkdir -p "$OPS/locks"
 [[ ! -L "$OPS/locks" && ! -L "$OPS/locks/$JOB.lock" ]]
 exec 9>>"$OPS/locks/$JOB.lock"
 if ! flock -n 9; then echo "ops $JOB skipped: previous run still owns the lock"; exit 0; fi
+
+# The operations overlay is layered on ONE exact runtime image, and every app
+# deploy replaces that runtime. The previous code asserted the binding and
+# exited when it drifted, so all five cron jobs failed *silently*: inbox intake
+# died for 34 hours on 2026-11-27, and again on 2026-11-28 straight after a
+# rollout. The overlay is now rebuilt from the running image under the job
+# lock, so a stale pointer heals itself instead of stopping the pipeline.
+LOG="$ROOT/logs/vps-ops.log"
+ops_note() {
+  printf '[%s] ops %s: %s\n' "$(date -u +%FT%TZ)" "$JOB" "$*" >>"$LOG" 2>/dev/null || true
+}
+
+ops_image() {
+  local runtime worker recorded revision built
+  runtime="$(docker inspect --format '{{.Image}}' social-auto-upload)"
+  worker="$(docker inspect --format '{{.Image}}' social-auto-upload-worker)"
+  # An operational overlay is bound to the existing production pair, not a
+  # second publisher or an unapproved application/schema rollout.
+  if [[ "$runtime" != "$worker" ]]; then
+    ops_note "app and worker run different images ($runtime vs $worker)"
+    return 1
+  fi
+  recorded=""
+  if [[ -f "$OPS/image-id.txt" ]]; then recorded="$(cat "$OPS/image-id.txt")"; fi
+  if [[ "$recorded" =~ ^sha256:[0-9a-f]{64}$ ]] \
+     && docker image inspect "$recorded" >/dev/null 2>&1 \
+     && [[ "$(docker image inspect --format '{{index .Config.Labels "io.sau.operations-tools"}}' "$recorded" 2>/dev/null)" == 1 ]] \
+     && [[ "$(docker image inspect --format '{{index .Config.Labels "io.sau.runtime-image"}}' "$recorded" 2>/dev/null)" == "$runtime" ]]; then
+    printf '%s\n' "$recorded"
+    return 0
+  fi
+  ops_note "rebuilding overlay for runtime $runtime (recorded '${recorded:-none}')"
+  # Build FROM the running image itself: a tag such as :latest may be a
+  # different build of the same revision, which would make the label lie.
+  docker tag "$runtime" sau-runtime:current
+  revision="$(docker image inspect --format '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$runtime")"
+  if ! DOCKER_BUILDKIT=1 docker build -f "$ROOT/Dockerfile.ops" \
+        --build-arg SAU_RUNTIME_IMAGE=sau-runtime:current \
+        --build-arg SAU_RUNTIME_ID="$runtime" \
+        --build-arg SAU_OPS_REVISION="$revision" \
+        -t sau-ops-tools:current "$ROOT" >>"$LOG" 2>&1; then
+    ops_note "overlay rebuild FAILED for runtime $runtime"
+    return 1
+  fi
+  built="$(docker image inspect --format '{{.Id}}' sau-ops-tools:current)"
+  [[ "$built" =~ ^sha256:[0-9a-f]{64}$ ]] || return 1
+  printf '%s\n' "$built" >"$OPS/image-id.txt"
+  ops_note "overlay rebuilt: $built"
+  printf '%s\n' "$built"
+}
+
+IMAGE="$(ops_image)"
+[[ "$IMAGE" =~ ^sha256:[0-9a-f]{64}$ ]]
+[[ "$(docker image inspect --format '{{index .Config.Labels "io.sau.operations-tools"}}' "$IMAGE")" == 1 ]]
 NAME="sau-ops-$JOB"
 if docker container inspect "$NAME" >/dev/null 2>&1; then
   echo "Existing $NAME: reconcile the original container, do not replay." >&2
