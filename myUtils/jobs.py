@@ -884,6 +884,36 @@ def cancel_job(job_id: int, *, db_path: Path | None = None) -> Job:
 DAILY_PUBLISH_CAP = int(os.environ.get("SAU_DAILY_PUBLISH_CAP", "2") or 0)
 
 
+#: Platforms whose terms forbid nudity. NSFW media must never be claimed for them,
+#: whatever the account selection did at submission time.
+NSFW_RESTRICTED_PLATFORMS = frozenset({"instagram", "facebook", "threads", "youtube", "tiktok"})
+
+
+def _payload_rating(payload: dict) -> str:
+    """Rating of the media this payload would publish; fails closed to ``nsfw``."""
+    from myUtils import content_rating
+    # An explicit operator label is authoritative: ``content_rating`` can only
+    # force NSFW from the filename, and a genuinely SFW post whose file is not
+    # tagged would otherwise be refused forever on the restrictive platforms.
+    labelled = str(payload.get("contentRating") or payload.get("sfwFlag") or "").strip().lower()
+    if labelled in {content_rating.RATING_SFW, content_rating.RATING_NSFW}:
+        return labelled
+    artifacts = payload.get("artifacts") or []
+    paths = [str(item.get("local_path") or "") for item in artifacts if isinstance(item, dict)]
+    if not paths:
+        return "unlabelled"
+    try:
+        return content_rating.rating_for_media(paths)
+    except Exception:  # noqa: BLE001 - an unreadable rating must not publish
+        return "nsfw"
+
+
+def _nsfw_platform_blocked(platform: str, rating: str) -> bool:
+    """True when this rating must not go to this platform."""
+    return (str(rating).strip().lower() == "nsfw"
+            and str(platform or "").strip().lower() in NSFW_RESTRICTED_PLATFORMS)
+
+
 def _content_key(file_ref, job_id) -> str:
     """Identity of the *content* a target publishes.
 
@@ -962,9 +992,31 @@ def claim_next_targets(
         rows = []
         touched = _account_content_keys(conn, now)
         cap = DAILY_PUBLISH_CAP
+        gate: dict = {}
+
+        def _job_gate(job_id):
+            """(platform, rating) for a job, looked up once per claim batch."""
+            if job_id not in gate:
+                found = conn.execute(
+                    "SELECT platform, payload_json FROM publish_jobs WHERE id = ?", (job_id,)
+                ).fetchone()
+                if found is None:
+                    gate[job_id] = None
+                else:
+                    try:
+                        payload = json.loads(found[1] or "{}")
+                    except ValueError:
+                        payload = {}
+                    gate[job_id] = (found[0], _payload_rating(payload))
+            return gate[job_id]
+
         candidates = _eligible_targets(conn, now, excluded_accounts, prepare_ahead_seconds=warm_duration)
         try:
             for row in candidates:
+                info = _job_gate(row["job_id"])
+                if info and _nsfw_platform_blocked(info[0], info[1]):
+                    # NSFW never reaches a platform that forbids it; leave the row for review.
+                    continue
                 account = str(row["account_ref"] or "")
                 key = _content_key(row["file_ref"], row["job_id"])
                 bucket = touched.setdefault(account, set())
