@@ -897,26 +897,36 @@ def _content_key(file_ref, job_id) -> str:
     return "job:%s" % job_id
 
 
-def _daily_content_keys(conn: sqlite3.Connection, now_iso: str) -> set:
-    """Contents already published today, plus those still in flight."""
+def _account_content_keys(conn: sqlite3.Connection, now_iso: str) -> dict:
+    """Per account, the contents published today plus those still in flight."""
     day = str(now_iso)[:10]
     rows = conn.execute(
-        "SELECT file_ref, job_id FROM publish_job_targets "
+        "SELECT account_ref, file_ref, job_id FROM publish_job_targets "
         "WHERE (status = 'succeeded' AND substr(coalesce(finished_at, ''), 1, 10) = ?) "
         "   OR status IN ('running', 'awaiting_delivery')", (day,)).fetchall()
-    keys = set()
+    buckets: dict = {}
     for row in rows:
         # Positional access: the helper must work with and without a row factory.
-        keys.add(_content_key(row[0], row[1]))
-    return keys
+        buckets.setdefault(str(row[0] or ""), set()).add(_content_key(row[1], row[2]))
+    return buckets
 
 
-def _daily_cap_reached(conn: sqlite3.Connection, now_iso: str, *, cap: int | None = None) -> bool:
-    """True when today already published ``cap`` *contents*."""
+def _account_cap_reached(conn: sqlite3.Connection, account_ref: str, now_iso: str,
+                        *, cap: int | None = None) -> bool:
+    """True when *this account* already published ``cap`` contents today."""
     limit = DAILY_PUBLISH_CAP if cap is None else int(cap)
     if limit <= 0:
         return False
-    return len(_daily_content_keys(conn, now_iso)) >= limit
+    return len(_account_content_keys(conn, now_iso).get(str(account_ref or ""), ())) >= limit
+
+
+def _daily_cap_reached(conn: sqlite3.Connection, now_iso: str, *, cap: int | None = None) -> bool:
+    """True when every account that published today already reached the ceiling."""
+    limit = DAILY_PUBLISH_CAP if cap is None else int(cap)
+    if limit <= 0:
+        return False
+    buckets = _account_content_keys(conn, now_iso)
+    return bool(buckets) and all(len(keys) >= limit for keys in buckets.values())
 
 
 def claim_next_targets(
@@ -950,17 +960,19 @@ def claim_next_targets(
         now = _now_iso()
         expires = _after_seconds(duration, now=now)
         rows = []
-        touched = _daily_content_keys(conn, now)
+        touched = _account_content_keys(conn, now)
         cap = DAILY_PUBLISH_CAP
         candidates = _eligible_targets(conn, now, excluded_accounts, prepare_ahead_seconds=warm_duration)
         try:
             for row in candidates:
+                account = str(row["account_ref"] or "")
                 key = _content_key(row["file_ref"], row["job_id"])
-                # A content that is already publishing today may finish its
-                # fan-out; a *new* content only fits while the day is under cap.
-                if key not in touched and cap > 0 and len(touched) >= cap:
+                bucket = touched.setdefault(account, set())
+                # A content already publishing for this account may finish its
+                # fan-out; a *new* content only fits while that account is under cap.
+                if key not in bucket and cap > 0 and len(bucket) >= cap:
                     continue
-                touched.add(key)
+                bucket.add(key)
                 rows.append(row)
                 if len(rows) == limit:
                     break
