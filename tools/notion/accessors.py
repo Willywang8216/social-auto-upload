@@ -24,6 +24,7 @@ import json
 import os
 import urllib.error
 import urllib.request
+from urllib.parse import quote
 from pathlib import Path
 
 NOTION_API = "https://api.notion.com/v1"
@@ -107,17 +108,25 @@ class NotionAccessor:
             f"properties: {sorted(props)}")
 
     # ---- rows --------------------------------------------------------
-    def fetch_pending_rows(self, db_id: str) -> list[dict]:
-        """Pages whose publish column equals 完成未發布."""
+    def fetch_pending_rows(self, db_id: str, *, status: str = FINISHED_UNPUBLISHED) -> list[dict]:
+        """Pages whose publish column equals ``status``.
+
+        The name is historical: the scheduler asks for 完成未發佈 (ready to go).
+        A *history* consumer such as the RAG index asks for 完成已發佈 (already
+        published) instead - and reusing the scheduler's query unchanged is the
+        difference between indexing every past piece and indexing nothing at
+        all, which is exactly what the index CLI did until this parameter
+        existed.
+        """
         name, ptype = self.publish_property(db_id)
         condition = {
             "property": name,
-            "select": {"equals": FINISHED_UNPUBLISHED},
+            "select": {"equals": status},
         }
         if ptype == "status":
-            condition = {"property": name, "status": {"equals": FINISHED_UNPUBLISHED}}
+            condition = {"property": name, "status": {"equals": status}}
         elif ptype == "rich_text":
-            condition = {"property": name, "rich_text": {"equals": FINISHED_UNPUBLISHED}}
+            condition = {"property": name, "rich_text": {"equals": status}}
 
         rows: list[dict] = []
         cursor: str | None = None
@@ -132,7 +141,7 @@ class NotionAccessor:
                     "page_id": result.get("id"),
                     "title": _extract_title(properties),
                     "content": _extract_body(properties),
-                    "publish_status": FINISHED_UNPUBLISHED,
+                    "publish_status": status,
                     "url": result.get("url"),
                     **_extract_fields(properties),
                 })
@@ -157,6 +166,42 @@ class NotionAccessor:
         else:
             value = {"select": {"name": FINISHED_PUBLISHED}}
         return self._request("PATCH", f"/pages/{page_id}", {"properties": {name: value}})
+
+    # ---- page body ---------------------------------------------------
+    def fetch_page_text(self, page_id: str, *, max_blocks: int = 2000) -> str:
+        """Concatenated plain text of a page's blocks.
+
+        The operator's long-form lives in the page body, not in a rich_text
+        property. Reading only the property is why the index CLI reported
+        "3 publishable rows but all have an empty content property" against a
+        database full of published articles: the rows were fine, the reader
+        was looking in the wrong place.
+        """
+        text_block_types = {
+            "paragraph", "heading_1", "heading_2", "heading_3",
+            "bulleted_list_item", "numbered_list_item", "quote", "code",
+        }
+        lines: list[str] = []
+        cursor: str | None = None
+        seen = 0
+        while True:
+            path = f"/blocks/{page_id}/children?page_size=100"
+            if cursor:
+                path = f"{path}&start_cursor={quote(str(cursor), safe='')}"
+            payload = self._request("GET", path)
+            for block in payload.get("results") or []:
+                seen += 1
+                if seen > max_blocks:
+                    return "\n\n".join(lines).strip()
+                kind = str(block.get("type") or "")
+                if kind in text_block_types:
+                    text = _plain(block.get(kind) or {}, "rich_text")
+                    if text.strip():
+                        lines.append(text.strip())
+            if not payload.get("has_more"):
+                break
+            cursor = payload.get("next_cursor")
+        return "\n\n".join(lines).strip()
 
 
 def _extract_title(properties: dict) -> str:

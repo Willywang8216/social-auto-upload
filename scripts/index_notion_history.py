@@ -135,17 +135,30 @@ def _row_title(row: dict) -> str:
 
 
 def _fetch_rows(db_id: str, limit: int) -> tuple[list[dict], int]:
-    """Publishable rows from the database, plus the count of scaffolding skipped."""
+    """Already-published rows, plus the count of scaffolding skipped.
+
+    A history index has to read 完成已發佈, not the scheduler's 完成未發佈.
+    With the scheduler's status this CLI reported "nothing to index" against
+    live databases that hold hundreds of published pieces - the retrieval
+    feature would have shipped with a permanently empty index.
+    """
     accessor = accessors.NotionAccessor()
     kept: list[dict] = []
     skipped = 0
-    for row in accessor.fetch_pending_rows(db_id):
+    for row in accessor.fetch_pending_rows(db_id, status=accessors.FINISHED_PUBLISHED):
         if limit and len(kept) >= limit:
             break
         if not accessors.is_publishable(row):
             # Prompts / site settings: operator scaffolding, never content.
             skipped += 1
             continue
+        if not str(row.get("content") or "").strip():
+            # The article lives in the page body; the first rich_text property
+            # is usually empty, which is why every published row looked blank.
+            try:
+                row["content"] = accessor.fetch_page_text(str(row.get("page_id") or ""))
+            except Exception:  # noqa: BLE001 - one unreadable page must not stop the run
+                row["content"] = ""
         kept.append(row)
     return kept, skipped
 
