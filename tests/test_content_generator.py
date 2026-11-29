@@ -65,12 +65,18 @@ class TestValidatePost:
         assert len(char_errors) == 0
 
     def test_twitter_over_limit(self):
-        long_msg = "✨ " + "x" * 300
-        errors = content_generator.validate_post("twitter", {
-            "message": long_msg,
-            "hashtags": ["#a", "#b", "#c"],
-        })
-        assert any("280" in e for e in errors)
+        """Over-limit copy is shortened to the ceiling, not reported.
+
+        37c67d5 changed the contract: validate_post fits the draft (preferring
+        the author's summary) instead of refusing to publish. What must still
+        hold is that the copy it leaves behind fits the platform limit.
+        """
+        from myUtils import text_limits
+
+        post = {"message": "✨ " + "x" * 300, "hashtags": ["#a", "#b", "#c"]}
+        errors = content_generator.validate_post("twitter", post)
+        assert text_limits.message_length(post["message"], "twitter") <= 280
+        assert not any("limit is" in e for e in errors), errors
 
     def test_twitter_requires_three_hashtags(self):
         errors = content_generator.validate_post("twitter", {
@@ -87,10 +93,13 @@ class TestValidatePost:
         assert any("emoji" in e for e in errors)
 
     def test_tiktok_over_limit(self):
-        errors = content_generator.validate_post("tiktok", {
-            "message": "x" * 2300,
-        })
-        assert any("2200" in e for e in errors)
+        """Same contract for TikTok: fitted, and the result honours the limit."""
+        from myUtils import text_limits
+
+        post = {"message": "x" * 2300}
+        errors = content_generator.validate_post("tiktok", post)
+        assert text_limits.message_length(post["message"], "tiktok") <= 2200
+        assert not any("limit is" in e for e in errors), errors
 
     def test_valid_post_no_errors(self):
         errors = content_generator.validate_post("instagram", {
