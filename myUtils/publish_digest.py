@@ -114,7 +114,13 @@ _JOB_ROUTE = "#/publish/queue?job={ident}"
 # Day-ahead notices link straight at the target being announced: the operator's
 # only action is "object", so the link has to land on the thing they may object
 # to. Kept as a single template so a route change is a one-line edit.
-_T1_TARGET_ROUTE = "/publish-center?target={ident}"
+#
+# The router uses createWebHashHistory() and has no server-side catch-all, so a
+# path URL like "/publish-center?target=<id>" is a hard 404 - and the old
+# "/publish-center" redirect dropped the query anyway, so even the SPA landed on
+# the compose page with no target. Use the real hash route, alongside
+# _MEDIA_GROUP_ROUTE/_JOB_ROUTE above.
+_T1_TARGET_ROUTE = "#/publish/compose?target={ident}"
 
 _CREATE_TABLE_SQL = f"""
 CREATE TABLE IF NOT EXISTS {DIGEST_TABLE} (
@@ -289,7 +295,10 @@ def _target_link(base: str, target_id: object) -> str | None:
 
     if not base:
         return None
-    return f"{base}{_T1_TARGET_ROUTE.format(ident=quote(str(target_id), safe=''))}"
+    # ``base`` carries no trailing slash and already includes the scheme and
+    # host; compose exactly like _link() so the route fragment joins with "/".
+    fragment = _T1_TARGET_ROUTE.format(ident=quote(str(target_id), safe=""))
+    return f"{base}/{fragment}"
 
 
 # --------------------------------------------------------------------------- #

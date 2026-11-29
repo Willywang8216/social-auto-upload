@@ -39,7 +39,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterable
 
-from myUtils import content_rating
+from myUtils import archive_naming, content_rating
 
 REPO = Path(__file__).resolve().parent.parent
 DEFAULT_DB = Path(os.environ.get("SAU_DB_PATH") or (REPO / "db" / "database.db"))
@@ -223,9 +223,17 @@ def campaign_copy(campaign_id: int, db_path: Path, limit: int = 12) -> list[tupl
 
 
 def archive_name(remote_path: str, entry: dict, campaign: dict) -> tuple[str, str]:
-    """(archived filename, publish date YYYYMMDD) for one inbox object."""
+    """(archived filename, publish date YYYYMMDD) for one inbox object.
+
+    A Notion-sourced item is named ``YYYYMMDD_<title>_<page id>``: the page id
+    reconstructs the Notion URL, so the archived file stays traceable years
+    later. An inbox upload that never came from Notion keeps the older
+    ``<title>_<RATING>_<date>`` shape - there is no id to anchor on, and
+    ``archive_filename`` deliberately refuses to invent one.
+    """
     source = Path(remote_path)
-    title = str(campaign["metadata"].get("title") or entry.get("topic") or entry.get("title") or "").strip()
+    metadata = campaign.get("metadata") or {}
+    title = str(metadata.get("title") or entry.get("topic") or entry.get("title") or "").strip()
     if not title:
         title = source.stem.split("__")[0] or source.stem
     rating = content_rating.rating_for_filename(entry.get("remotePath") or source.name).upper()
@@ -237,6 +245,17 @@ def archive_name(remote_path: str, entry: dict, campaign: dict) -> tuple[str, st
         or datetime.now().strftime("%Y-%m-%d")
     )
     date_token = str(when)[:10].replace("-", "")
+    page_id = str(metadata.get("notionPageId") or entry.get("notionPageId") or "").strip()
+    if page_id:
+        try:
+            return (
+                archive_naming.archive_filename(title, when, page_id, suffix=source.suffix),
+                date_token,
+            )
+        except ValueError:
+            # An unusable date or id must never strand a file on the inbox;
+            # fall through to the legacy name and let the archive complete.
+            pass
     return f"{safe_name(title)}_{rating}_{date_token}{source.suffix}", date_token
 
 

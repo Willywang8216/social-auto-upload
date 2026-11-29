@@ -6,8 +6,10 @@ stopped telling them what was still pending. These tests pin the three rules
 that make the automatic version safe:
 
   1. only media that a campaign has *taken responsibility for* is moved,
-  2. the archived name follows ``<Title>_<SFW|NSFW>_<YYYYMMDD>`` and the note
-     carries the campaign's copy,
+  2. the archived name follows ``<Title>_<SFW|NSFW>_<YYYYMMDD>``, or
+     ``<YYYYMMDD>_<title>_<Notion page id>`` when the item came from Notion
+     (the page id reconstructs the URL, so it stays traceable), and the
+     note carries the campaign's copy,
   3. nothing is deleted when a move fails and the queue entry is only dropped
      once the move succeeded.
 """
@@ -248,6 +250,39 @@ def test_archive_honors_shared_lock_and_preserves_concurrent_publish_claim(tmp_p
     assert final['ready'][0]['autoPublishState'] == 'publishing'
     assert final['ready'][0]['autoSubmissionStartAt'] == '2026-11-18T21:00:00'
     assert final['owner_receipt'] == {'original': 'retain'}
+
+
+class NotionArchiveNameTests(unittest.TestCase):
+    """A Notion-sourced item is named by date, title and page id."""
+
+    def _campaign(self, page_id, when="2026-12-01T13:00:00"):
+        metadata = {"title": "The Overlap Myth"}
+        if page_id is not None:
+            metadata["notionPageId"] = page_id
+        return {"metadata": metadata, "first_success": when}
+
+    def test_page_id_is_kept_so_the_item_stays_traceable(self) -> None:
+        name, date_token = inbox_archive.archive_name(
+            "nw/img/clip__sfw.mp4", {}, self._campaign("1f2e3d4c5b6a7890")
+        )
+        self.assertEqual(date_token, "20261201")
+        self.assertTrue(name.startswith("20261201_"), name)
+        self.assertIn("1f2e3d4c5b6a7890", name)
+        self.assertTrue(name.endswith(".mp4"), name)
+        for bad in '/\\:*?"<>|':
+            self.assertNotIn(bad, name, f"{bad!r} is illegal on Drive/Windows")
+
+    def test_inbox_items_without_a_page_id_keep_the_legacy_name(self) -> None:
+        name, _ = inbox_archive.archive_name(
+            "nw/img/clip__sfw.mp4", {}, self._campaign(None)
+        )
+        self.assertEqual(name, "The Overlap Myth_SFW_20261201.mp4")
+
+    def test_a_blank_page_id_falls_back_instead_of_failing(self) -> None:
+        name, _ = inbox_archive.archive_name(
+            "nw/img/clip__sfw.mp4", {}, self._campaign("   ")
+        )
+        self.assertEqual(name, "The Overlap Myth_SFW_20261201.mp4")
 
 
 if __name__ == "__main__":

@@ -250,7 +250,7 @@ class DigestWindowTestCase(unittest.TestCase):
             "edit:  https://app.example.com/#/publish/queue?job=1", digest["body"]
         )
         # The T-1 affordance must not leak into the daily digest.
-        self.assertNotIn("publish-center", digest["body"])
+        self.assertNotIn("publish/compose", digest["body"])
         self.assertNotIn("account:tomorrow", digest["body"])
 
     def test_today_and_t1_slots_are_independent(self):
@@ -290,9 +290,9 @@ class DigestWindowTestCase(unittest.TestCase):
         target_ids = [t["target_id"] for g in linked["groups"] for t in g["targets"]]
         self.assertEqual(len(target_ids), 2)
         for target_id in target_ids:
-            expected = f"https://app.example.com/publish-center?target={target_id}"
+            expected = f"https://app.example.com/#/publish/compose?target={target_id}"
             self.assertIn(expected, linked["body"])
-        self.assertEqual(linked["body"].count("publish-center?target="), 2)
+        self.assertEqual(linked["body"].count("#/publish/compose?target="), 2)
 
     def test_explicit_app_url_beats_the_environment(self):
         self.add_job(1, "tiktok")
@@ -304,7 +304,7 @@ class DigestWindowTestCase(unittest.TestCase):
             )
 
         self.assertIn(
-            "https://explicit.example.com/publish-center?target=1", digest["body"]
+            "https://explicit.example.com/#/publish/compose?target=1", digest["body"]
         )
         self.assertNotIn("from-env", digest["body"])
 
@@ -385,7 +385,7 @@ class DigestWindowTestCase(unittest.TestCase):
         self.assertEqual(code, 0)
         printed = stdout.getvalue()
         self.assertIn("scheduled for 2026-12-01", printed)
-        self.assertIn("https://app.example.com/publish-center?target=", printed)
+        self.assertIn("https://app.example.com/#/publish/compose?target=", printed)
         self.assertIn("account:tomorrow", printed)
         # A preview must never claim the reservation.
         with closing(sqlite3.connect(self.db)) as conn:
