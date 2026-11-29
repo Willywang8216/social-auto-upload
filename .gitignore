@@ -257,3 +257,10 @@ backups/
 
 # Consolidated VPS operations: private receipts, rollback and ephemeral checks.
 /ops/
+
+# sqlite side files and pre-change copies
+db/*.db-journal
+db/*.db-wal
+db/*.db-shm
+db/*.before-*
+db/*.sqlite3
