@@ -289,3 +289,86 @@ def fit_generated_message(message: str, platform: str) -> str:
     if limit is None:
         return text
     return truncate_message(text, platform, field="message", max_length=limit)
+
+
+_FIT_SENTENCE = re.compile(r"(?<=[\u3002\uff01\uff1f!?\u2026\n])")
+_FIT_FIRST_PARAGRAPH_SHARE = 0.6
+
+
+def fit_message(message: str, platform: str, *, field: str = "message",
+                max_length: int | None = None, ellipsis: str = "\u2026") -> str:
+    """Shorten copy until it satisfies the platform's ceiling for ``field``.
+
+    Deterministic and conservative, so a caller can rely on the result instead
+    of refusing to publish: keep the opening paragraph when it already carries
+    most of the budget (>= 60%), otherwise keep the longest prefix that ends on
+    a sentence boundary, and only fall back to a grapheme cut as a last resort.
+    Text that already fits is returned unchanged.
+    """
+    text = _text(message)
+    try:
+        return validate_message(text, platform, field=field, max_length=max_length)
+    except TextLimitError:
+        pass
+
+    limit, _unit = field_limit(platform, field)
+    if max_length is not None:
+        limit = min(limit, max_length) if limit is not None else max_length
+    if limit is None:
+        return text
+
+    stamp_length = message_length(ellipsis, platform, field=field)
+    paragraphs = [piece.strip() for piece in re.split(r"\n\s*\n", text) if piece.strip()]
+    if paragraphs and message_length(paragraphs[0], platform, field=field) <= limit:
+        if message_length(paragraphs[0], platform, field=field) >= _FIT_FIRST_PARAGRAPH_SHARE * limit:
+            return paragraphs[0]
+
+    prefix = ""
+    for piece in _FIT_SENTENCE.split(text):
+        trial = (prefix + piece).strip()
+        if not trial:
+            continue
+        if message_length(trial, platform, field=field) > limit - stamp_length:
+            break
+        prefix = trial
+    if prefix:
+        remainder = text[len(prefix):]
+        if remainder and not remainder[0].isspace() and remainder[0] not in "\u3002\uff01\uff1f!?\u2026":
+            # The cut landed inside a word or hashtag; drop that partial token so
+            # a reader never sees a broken tag such as "#naturism #na".
+            trimmed = re.sub(r"\S+$", "", prefix).rstrip()
+            if trimmed:
+                prefix = trimmed
+        return validate_message(prefix + ellipsis, platform, field=field, max_length=max_length)
+    return truncate_message(text, platform, field=field, max_length=max_length, ellipsis=ellipsis)
+
+
+def fit_draft_for_platform(draft: dict, platform: str) -> dict:
+    """Return ``draft`` with message/description/title fitted to the platform.
+
+    The reserved budget accounts for the hashtags the composer appends, because
+    those count towards the published length even when the author did not type
+    them into the message.
+    """
+    fitted = dict(draft)
+    message = _text(fitted.get("message", ""))
+    limit = strictest_message_limit(platform)
+    if limit is not None and message:
+        tags = fitted.get("hashtags", [])
+        if isinstance(tags, str):
+            tags = [tag.strip() for tag in tags.split(",") if tag.strip()]
+        missing = [tag if str(tag).startswith("#") else "#" + str(tag) for tag in tags or []
+                   if str(tag).strip()
+                   and (tag if str(tag).startswith("#") else "#" + str(tag)).lower() not in message.lower()]
+        reserve = 0
+        if missing and platform != "youtube":
+            reserve = message_length("\n\n" + " ".join(missing), platform)
+        fitted["message"] = fit_message(message, platform, max_length=max(0, limit - reserve))
+    for key, field in (("title", "title"), ("description", "description")):
+        value = fitted.get(key)
+        if isinstance(value, str) and value:
+            try:
+                fitted[key] = validate_message(value, platform, field=field)
+            except TextLimitError:
+                fitted[key] = fit_message(value, platform, field=field)
+    return fitted

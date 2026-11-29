@@ -756,6 +756,7 @@ def validate_post(platform: str, post_data: dict) -> list[str]:
     if not isinstance(message, str) or not message.strip():
         errors.append("Message is empty or not text")
     try:
+        post_data.update(text_limits.fit_draft_for_platform(post_data, platform))
         text_limits.validate_post_text({"draft": post_data}, platform)
     except ValueError as exc:
         errors.append(str(exc))
