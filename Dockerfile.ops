@@ -10,6 +10,7 @@ USER 0
 COPY sau_inbox/watch.py sau_inbox/thumb.py sau_inbox/manual_platforms.py sau_inbox/gen_title.py sau_inbox/inbox_monitor.py /app/sau_inbox/
 COPY scripts/push_credentials_vault.py scripts/push_llm_stt_vault.py /app/scripts/
 COPY myUtils/inbox_archive.py /app/myUtils/inbox_archive.py
+COPY myUtils/archive_naming.py /app/myUtils/archive_naming.py
 COPY docker/ops-entrypoint.py /usr/local/bin/sau-ops-runner.py
 RUN chmod 0444 /app/sau_inbox/*.py /app/scripts/push_credentials_vault.py /app/scripts/push_llm_stt_vault.py /app/myUtils/inbox_archive.py /usr/local/bin/sau-ops-runner.py \
     && mkdir -p /home/will/social-auto-upload/ops \
