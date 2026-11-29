@@ -41,7 +41,7 @@ def render_video(paths, seconds, output, *, runner=run):
     command += ['-f', 'lavfi', '-i', 'anullsrc=r=48000:cl=stereo']
     filters = []
     for index, length in enumerate(seconds):
-        filters.append(f'[{index}:v]format=yuv420p,setsar=1,fade=t=in:st=0:d=0.25,fade=t=out:st={length - .25}:d=0.25[v{index}]')
+        filters.append(f'[{index}:v]format=yuv420p,setrange=range=limited,setsar=1,fade=t=in:st=0:d=0.25,fade=t=out:st={length - .25}:d=0.25[v{index}]')
     filters.append(''.join(f'[v{i}]' for i in range(len(paths))) + f'concat=n={len(paths)}:v=1:a=0[out]')
     command += ['-filter_complex', ';'.join(filters), '-map', '[out]', '-map', f'{len(paths)}:a',
                 '-c:v', 'libx264', '-profile:v', 'high', '-pix_fmt', 'yuv420p', '-preset', 'fast',

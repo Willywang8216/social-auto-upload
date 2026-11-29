@@ -32,7 +32,7 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(REPO_ROOT))
 
 from myUtils import notion_posting  # noqa: E402
-from tools.notion.accessors import NotionAccessor, NotionError  # noqa: E402
+from tools.notion.accessors import NotionAccessor, NotionError, is_publishable  # noqa: E402
 
 DBS = {"nw": notion_posting.NW_DB_ID, "sw": notion_posting.SW_DB_ID}
 
@@ -108,6 +108,24 @@ def run(db_keys: list[str], *, publish: bool, dry_run: bool, db_path: Path | Non
             return 1
         for row in rows:
             row.setdefault("brand", key)
+        # Prompts / Site Settings rows are operator scaffolding, never articles:
+        # publishing one would post an internal prompt as a blog entry.
+        publishable = [row for row in rows if is_publishable(row)]
+        skipped = len(rows) - len(publishable)
+        if skipped:
+            print(f"[{key}] skipped {skipped} non-publishable row(s) (Prompts / Site Settings)")
+        rows = publishable
+        # The article lives in page blocks, not in a property. Reading only the
+        # property published the 'keyword' string - or nothing at all - and the
+        # job then failed downstream with "requires a message".
+        for row in rows:
+            try:
+                page_text = accessor.fetch_page_text(str(row.get("page_id") or ""))
+            except NotionError as exc:
+                print(f"[{key}] could not read page body {row.get('page_id')}: {exc}", file=sys.stderr)
+                continue
+            if page_text.strip():
+                row["content"] = page_text
         print(f"[{key}] {len(rows)} row(s) with publish={notion_posting.STATUS_FINISHED_UNPUBLISHED}")
         if not rows:
             continue

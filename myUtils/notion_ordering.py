@@ -31,17 +31,20 @@ class EpisodeOrderError(ValueError):
         self.details = {"episodeOrderConflict": True, "earlier": earlier, "later": later}
 
 
-def film_order(row: dict) -> int | None:
+def film_order(row: dict) -> float | None:
     """The row's ``Film order``, or None when it is absent/non-numeric.
 
     ``bool`` is excluded on purpose: ``True`` is a number in Python but never a
-    legitimate episode number.
+    legitimate episode number. Fractions are preserved: live data uses 1.1, 1.2
+    ... 7.2 for sub-episodes inside a series, and truncating them to int made
+    such pairs compare equal, which raised a false EpisodeOrderError.
     """
 
     value = row.get("film_order")
     if isinstance(value, bool) or not isinstance(value, (int, float)):
         return None
-    return int(value)
+    number = float(value)
+    return int(number) if number.is_integer() else number
 
 
 def series_key(row: dict) -> tuple[str, str]:
@@ -63,7 +66,7 @@ def assert_chronological(rows: Iterable[dict]) -> None:
     not the immediately preceding one, so 1, 3, 2 is caught as well as 3, 1.
     """
 
-    grouped: dict[tuple[str, str], list[tuple[int, str]]] = {}
+    grouped: dict[tuple[str, str], list[tuple[float, str]]] = {}
     for row in rows:
         order = film_order(row)
         if order is None:
@@ -72,7 +75,7 @@ def assert_chronological(rows: Iterable[dict]) -> None:
 
     for (brand, category), entries in grouped.items():
         entries.sort(key=lambda item: item[1])
-        highest: int | None = None
+        highest: float | None = None
         for order, moment in entries:
             if highest is not None and order < highest:
                 series = " / ".join(part for part in (brand, category) if part) or "series"
@@ -94,7 +97,7 @@ def next_publishable(rows: Iterable[dict]) -> list[dict]:
     """
 
     ordered: list[dict] = []
-    highest: dict[tuple[str, str], int] = {}
+    highest: dict[tuple[str, str], float] = {}
     for row in sorted(rows, key=_moment):
         order = film_order(row)
         if order is None:
