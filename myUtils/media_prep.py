@@ -394,6 +394,7 @@ def shrink(
     crf: int = CRF_DEFAULT,
     threshold_mb: float | None = None,
     platforms=None,
+    force: bool = False,
 ) -> Path:
     """Compress ``src`` into ``out_dir/<stem>_pub.mp4`` when needed.
 
@@ -401,8 +402,12 @@ def shrink(
     encode (the publishing profile above) writes the output MP4, otherwise the
     source is copied unchanged. Either way the returned Path exists.
 
-    ``platforms`` (or an explicit ``threshold_mb``) picks the size trigger; see
-    ``resolve_size_limit_mb``.
+
+    ``force`` skips that shortcut. It only reads *container* facts, so a file
+    that already fits the pixels but has the wrong codec/profile/pixel format
+    (Telegram wants H.264 High + yuv420p) is copied through untouched and then
+    refused by ``media_compliance.validate_video``. A caller that knows the
+    platform's codec rules forces the re-encode.
     """
     src_path = Path(src).expanduser().resolve()
     out_dir_path = Path(out_dir).expanduser().resolve()
@@ -410,7 +415,7 @@ def shrink(
     out_path = out_dir_path / f"{src_path.stem}_pub.mp4"
 
     meta = probe(src_path)
-    if not should_shrink(meta, threshold_mb=threshold_mb, platforms=platforms):
+    if not force and not should_shrink(meta, threshold_mb=threshold_mb, platforms=platforms):
         shutil.copy2(src_path, out_path)
         return out_path
 

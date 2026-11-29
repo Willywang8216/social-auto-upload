@@ -33,20 +33,50 @@ NSFW_RESTRICTED_PLATFORMS: frozenset[str] = frozenset(
 # space, underscore, dash or dot — or be the whole stem. ``\b`` alone is not
 # enough because ``_`` counts as a word character, so ``sfw_morning`` would
 # fail the edge check while ``SFW morning`` passed.
-_SFW_EDGE = re.compile(r"^sfw(?:[\s_\-.]|$)|(?:^|[\s_\-.])sfw$", re.IGNORECASE)
+_SFW_EDGE = re.compile(r"^sfw(?:[\s_\-.]|$)|(?:^|[\s_\-])sfw$", re.IGNORECASE)
+
+# A standalone ``nsfw`` token anywhere in the cleaned stem beats ``sfw``: a name
+# that carries both is contradictory, and the strict reading is the safe one.
+_NSFW_TOKEN = re.compile(r"(?:^|[\s_\-])nsfw(?:$|[\s_\-])", re.IGNORECASE)
+
+#: The pipeline decorates its own published derivatives *after* the operator's
+#: tag: ``<name>__sfw-watermarked_video_part8of19_pub.mp4``. Those decorations
+#: sit to the right of the tag, so the edge rule cannot see it until they come
+#: off. Every alternative here is a decoration the pipeline itself appends; a
+#: bare unlabelled name still matches none of them and stays NSFW.
+_DERIVATIVE = re.compile(
+    r"(?:"
+    r"[-_](?:watermarked|watermark)(?:_(?:video|image))?"
+    r"|_part\d+(?:of\d+)?"
+    r"|_sfw_pub"
+    r"|_nsfw_pub"
+    r"|_pub"
+    r"|_tg"
+    r")+$",
+    re.IGNORECASE,
+)
+
+
+def _strip_derivatives(stem: str) -> str:
+    """Remove the pipeline's own filename decorations, outermost first."""
+    previous = None
+    while previous != stem:
+        previous, stem = stem, _DERIVATIVE.sub("", stem)
+    return stem
 
 
 def rating_for_filename(name: str) -> str:
     """``sfw`` when the stem starts or ends with the token ``sfw``; else ``nsfw``.
 
     Only the basename's stem is inspected, so a parent directory called
-    ``sfw_batch`` does not launder its contents, and ``_part1`` / ``_pub``
-    suffixes are stripped first so ``SFW clip_part2_pub.mp4`` still matches
-    the edge rule the operator stated.
+    ``sfw_batch`` does not launder its contents. The pipeline's own decorations
+    (``__sfw-watermarked_video_part8of19_pub``) are stripped first, because they
+    are appended *after* the operator's tag and would otherwise hide it — that
+    bug put a maths tutorial bound for Instagram on the NSFW pile.
     """
-    stem = PurePath(str(name)).stem.strip()
-    # Strip the pipeline's own suffixes so they don't hide the trailing token.
-    stem = re.sub(r"(?:_part\d+|_pub|_sfw_pub|_nsfw_pub)+$", "", stem, flags=re.IGNORECASE)
+    stem = _strip_derivatives(PurePath(str(name)).stem.strip())
+    if _NSFW_TOKEN.search(stem):
+        return RATING_NSFW
     return RATING_SFW if _SFW_EDGE.search(stem) else RATING_NSFW
 
 
