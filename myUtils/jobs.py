@@ -884,16 +884,39 @@ def cancel_job(job_id: int, *, db_path: Path | None = None) -> Job:
 DAILY_PUBLISH_CAP = int(os.environ.get("SAU_DAILY_PUBLISH_CAP", "2") or 0)
 
 
+def _content_key(file_ref, job_id) -> str:
+    """Identity of the *content* a target publishes.
+
+    One video/image/article fanned out to several profiles and platforms is a
+    single post as far as the daily ceiling is concerned, so the key is the
+    source reference (``campaign_post:<id>``) rather than the target.
+    """
+    ref = str(file_ref or "").strip()
+    if ref:
+        return ref
+    return "job:%s" % job_id
+
+
+def _daily_content_keys(conn: sqlite3.Connection, now_iso: str) -> set:
+    """Contents already published today, plus those still in flight."""
+    day = str(now_iso)[:10]
+    rows = conn.execute(
+        "SELECT file_ref, job_id FROM publish_job_targets "
+        "WHERE (status = 'succeeded' AND substr(coalesce(finished_at, ''), 1, 10) = ?) "
+        "   OR status IN ('running', 'awaiting_delivery')", (day,)).fetchall()
+    keys = set()
+    for row in rows:
+        # Positional access: the helper must work with and without a row factory.
+        keys.add(_content_key(row[0], row[1]))
+    return keys
+
+
 def _daily_cap_reached(conn: sqlite3.Connection, now_iso: str, *, cap: int | None = None) -> bool:
-    """True when today already published ``cap`` posts, so nothing may be claimed."""
+    """True when today already published ``cap`` *contents*."""
     limit = DAILY_PUBLISH_CAP if cap is None else int(cap)
     if limit <= 0:
         return False
-    day = str(now_iso)[:10]
-    row = conn.execute(
-        "SELECT COUNT(*) FROM publish_job_targets WHERE status = 'succeeded' "
-        "AND substr(coalesce(finished_at, ''), 1, 10) = ?", (day,)).fetchone()
-    return int(row[0] or 0) >= limit
+    return len(_daily_content_keys(conn, now_iso)) >= limit
 
 
 def claim_next_targets(
@@ -926,12 +949,18 @@ def claim_next_targets(
     with _transaction(db_path) as conn:
         now = _now_iso()
         expires = _after_seconds(duration, now=now)
-        if _daily_cap_reached(conn, now):
-            return []
         rows = []
+        touched = _daily_content_keys(conn, now)
+        cap = DAILY_PUBLISH_CAP
         candidates = _eligible_targets(conn, now, excluded_accounts, prepare_ahead_seconds=warm_duration)
         try:
             for row in candidates:
+                key = _content_key(row["file_ref"], row["job_id"])
+                # A content that is already publishing today may finish its
+                # fan-out; a *new* content only fits while the day is under cap.
+                if key not in touched and cap > 0 and len(touched) >= cap:
+                    continue
+                touched.add(key)
                 rows.append(row)
                 if len(rows) == limit:
                     break
