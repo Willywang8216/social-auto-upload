@@ -57,12 +57,36 @@ def test_message_that_is_only_a_contact_block_is_never_emptied():
     assert payload == {}
 
 
-def test_trim_is_logged_with_hashes_for_the_audit_trail(caplog):
+def test_trim_is_logged_with_hashes_for_the_audit_trail():
+    """The guard must log the trim, whatever else the session did to logging.
+
+    This used ``caplog``, which only sees records that reach the root logger. In
+    a full-suite run the record stopped arriving and the assertion failed on an
+    empty capture, while the same test passed on its own - a property of the
+    session's logging state, not of the guard. Attaching the handler to the
+    emitting logger makes the assertion about the guard again.
+    """
     import logging
     from myUtils import prepared_publishers as pp
-    payload = {}
-    text = "\n\n".join([BODY, CTA, WITH_EMAIL])
-    with caplog.at_level(logging.WARNING, logger=pp.logger.name if hasattr(pp.logger, "name") else None):
+
+    captured: list[str] = []
+
+    class _Grab(logging.Handler):
+        def emit(self, record: logging.LogRecord) -> None:
+            captured.append(record.getMessage())
+
+    handler = _Grab(level=logging.WARNING)
+    target = logging.getLogger(pp.__name__)
+    previous_level = target.level
+    target.addHandler(handler)
+    target.setLevel(logging.WARNING)
+    try:
+        payload = {}
+        text = "\n\n".join([BODY, CTA, WITH_EMAIL])
         pp._threads_publishable_text(text, payload=payload)
-    messages = " ".join(record.getMessage() for record in caplog.records)
+    finally:
+        target.removeHandler(handler)
+        target.setLevel(previous_level)
+
+    messages = " ".join(captured)
     assert "threads text guard: dropped 1 contact line" in messages
