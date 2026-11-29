@@ -20,6 +20,7 @@ delayed by exponential backoff capped at ``max_backoff_seconds``.
 from __future__ import annotations
 
 import asyncio
+import traceback
 import contextlib
 import copy
 import inspect
@@ -1435,7 +1436,8 @@ class PublishWorker:
             if route == "native" and not delivery.publish_routes(payload).get("sociamonials"):
                 delivery.route_outcome(payload, "sociamonials", "unavailable" if can_backup else "not_safe_or_not_applicable")
             if self._transition(target, jobs.mark_target_failed, message):
-                log.error(f"publishing routes stopped: {message}")
+                log.error(f"publishing routes stopped: {message}\n"
+                          f"{traceback.format_exc()}")
                 self._alert_publish_failure(target, message)
             return
         delay = self._config.retry.backoff_for(attempts)

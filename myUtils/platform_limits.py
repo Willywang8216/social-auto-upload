@@ -78,7 +78,10 @@ VIDEO_MAX_SECONDS: dict[str, float | None] = {
     "bluesky": 600.0,
     "facebook": 14460.0,
     "instagram": 900.0,
-    "threads": 300.0,
+    # Measured 2026-11-29 (itsmenakedwill): a 276 s file reached container ERROR,
+    # 240 s and 200 s both reached FINISHED with identical media and copy, so the
+    # advertised 300 s is not attainable here. Cap at the proven ceiling.
+    "threads": 240.0,
     "tiktok": 600.0,        # SAU compatibility cap; inbox upload <=600s, Direct Post uses creator allowance
     "youtube": 43200.0,
     "reddit": 900.0,
