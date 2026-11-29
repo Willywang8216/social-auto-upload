@@ -207,7 +207,9 @@ def validate_intent(payload, *, platform, effective_provider="direct", account_c
             if key in source:
                 if not isinstance(source[key], str):
                     raise AdmissionError(f"{key} must be text", "unsupported_option")
-                if source[key] and effective_provider is not None and not supports_alt_text(platform, kind, effective_provider):
+                if (source[key] and effective_provider is not None
+                        and not supports_alt_text(platform, kind, effective_provider)
+                        and payload.get("acceptAltTextLoss") is not True):
                     raise AdmissionError(f"{platform}/{effective_provider} {kind or 'text'} cannot preserve approved {key}; review required", "unsupported_option")
         for key in ("firstComment", "first_comment"):
             if source.get(key) and effective_provider is not None and not supports_first_comment(platform, effective_provider):

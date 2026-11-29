@@ -23,6 +23,7 @@ target execution on top of it.
 
 from __future__ import annotations
 
+import os
 import copy
 import hashlib
 import json
@@ -877,6 +878,24 @@ def cancel_job(job_id: int, *, db_path: Path | None = None) -> Job:
 # --------------------------- worker-facing transitions ---------------------------
 
 
+#: Hard ceiling on successful publications per UTC day. The operator asked for
+#: two; every extra post is a decision, not an accident, so claiming simply stops
+#: once the day's successes reach this number. ``0`` disables the cap.
+DAILY_PUBLISH_CAP = int(os.environ.get("SAU_DAILY_PUBLISH_CAP", "2") or 0)
+
+
+def _daily_cap_reached(conn: sqlite3.Connection, now_iso: str, *, cap: int | None = None) -> bool:
+    """True when today already published ``cap`` posts, so nothing may be claimed."""
+    limit = DAILY_PUBLISH_CAP if cap is None else int(cap)
+    if limit <= 0:
+        return False
+    day = str(now_iso)[:10]
+    row = conn.execute(
+        "SELECT COUNT(*) FROM publish_job_targets WHERE status = 'succeeded' "
+        "AND substr(coalesce(finished_at, ''), 1, 10) = ?", (day,)).fetchone()
+    return int(row[0] or 0) >= limit
+
+
 def claim_next_targets(
     *,
     limit: int = 1,
@@ -907,6 +926,8 @@ def claim_next_targets(
     with _transaction(db_path) as conn:
         now = _now_iso()
         expires = _after_seconds(duration, now=now)
+        if _daily_cap_reached(conn, now):
+            return []
         rows = []
         candidates = _eligible_targets(conn, now, excluded_accounts, prepare_ahead_seconds=warm_duration)
         try:
