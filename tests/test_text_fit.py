@@ -41,3 +41,40 @@ def test_a_cut_never_lands_inside_a_hashtag():
     fitted = text_limits.fit_message(text, "bluesky")
     assert "#tag" not in fitted.split()[-1][:-1] or fitted.split()[-1].endswith(tuple("0123456789"))
     assert "\uff5c" not in fitted
+
+
+SUMMARY_DRAFT = {
+    "message": "A very long original message. " * 40,
+    "summary": "Short version the author already wrote.",
+    "cta": "Thanks for reading.",
+    "hashtags": ["#one", "#two"],
+}
+
+
+def test_summary_is_preferred_over_truncating_the_message():
+    fitted = text_limits.fit_draft_for_platform(SUMMARY_DRAFT, "bluesky")
+    assert fitted["message"].startswith("Short version the author already wrote.")
+    assert fitted["_fittedFrom"] == "summary"
+    composed = text_limits.composed_message({"draft": fitted}, "bluesky")
+    assert text_limits.message_length(composed, "bluesky") <= 300
+
+
+def test_summary_plus_cta_is_used_when_it_fits():
+    draft = dict(SUMMARY_DRAFT, summary="One line.")
+    fitted = text_limits.fit_draft_for_platform(draft, "telegram")
+    assert "Thanks for reading." in fitted["message"]
+    assert fitted["_fittedFrom"] == "summary"
+
+
+def test_without_a_summary_it_falls_back_to_truncation():
+    draft = {"message": "A very long message. " * 40}
+    fitted = text_limits.fit_draft_for_platform(draft, "bluesky")
+    assert fitted["_fittedFrom"] == "truncated-message"
+    assert text_limits.message_length(fitted["message"], "bluesky") <= 300
+
+
+def test_a_message_that_fits_is_never_rewritten():
+    draft = {"message": "Short.", "summary": "Different summary."}
+    fitted = text_limits.fit_draft_for_platform(draft, "bluesky")
+    assert fitted["message"] == "Short."
+    assert "_fittedFrom" not in fitted

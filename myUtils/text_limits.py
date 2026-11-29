@@ -343,32 +343,78 @@ def fit_message(message: str, platform: str, *, field: str = "message",
     return truncate_message(text, platform, field=field, max_length=max_length, ellipsis=ellipsis)
 
 
-def fit_draft_for_platform(draft: dict, platform: str) -> dict:
-    """Return ``draft`` with message/description/title fitted to the platform.
+def _composer_hashtags(draft: dict, message: str, platform: str) -> str:
+    """The hashtag line ``composed_message`` will append, if any."""
+    if platform == "youtube":
+        return ""
+    tags = draft.get("hashtags", [])
+    if isinstance(tags, str):
+        tags = [tag.strip() for tag in tags.split(",") if tag.strip()]
+    if not isinstance(tags, list):
+        return ""
+    missing = []
+    for tag in tags:
+        if not str(tag).strip():
+            continue
+        label = tag if str(tag).startswith("#") else "#" + str(tag)
+        if label.lower() not in message.lower():
+            missing.append(label)
+    return "\n\n" + " ".join(missing) if missing else ""
 
-    The reserved budget accounts for the hashtags the composer appends, because
-    those count towards the published length even when the author did not type
-    them into the message.
+
+def _fit_auxiliary_fields(draft: dict, platform: str) -> dict:
+    for key, field in (("title", "title"), ("description", "description")):
+        value = draft.get(key)
+        if isinstance(value, str) and value:
+            try:
+                draft[key] = validate_message(value, platform, field=field)
+            except TextLimitError:
+                draft[key] = fit_message(value, platform, field=field)
+    return draft
+
+
+def fit_draft_for_platform(draft: dict, platform: str) -> dict:
+    """Return ``draft`` fitted to the platform, preferring the author's summary.
+
+    Cutting a long message leaves a sentence that stops mid-thought. When the
+    draft carries a ``summary`` (the author already wrote a short version), that
+    summary plus the CTA becomes the caption whenever it fits. Truncation is kept
+    only as the last resort, and the budget always reserves room for the hashtags
+    the composer appends.
     """
     fitted = dict(draft)
     message = _text(fitted.get("message", ""))
     limit = strictest_message_limit(platform)
-    if limit is not None and message:
-        tags = fitted.get("hashtags", [])
-        if isinstance(tags, str):
-            tags = [tag.strip() for tag in tags.split(",") if tag.strip()]
-        missing = [tag if str(tag).startswith("#") else "#" + str(tag) for tag in tags or []
-                   if str(tag).strip()
-                   and (tag if str(tag).startswith("#") else "#" + str(tag)).lower() not in message.lower()]
-        reserve = 0
-        if missing and platform != "youtube":
-            reserve = message_length("\n\n" + " ".join(missing), platform)
-        fitted["message"] = fit_message(message, platform, max_length=max(0, limit - reserve))
-    for key, field in (("title", "title"), ("description", "description")):
-        value = fitted.get(key)
-        if isinstance(value, str) and value:
-            try:
-                fitted[key] = validate_message(value, platform, field=field)
-            except TextLimitError:
-                fitted[key] = fit_message(value, platform, field=field)
-    return fitted
+    if limit is None or not message:
+        return _fit_auxiliary_fields(fitted, platform)
+
+    reserve_text = _composer_hashtags(fitted, message, platform)
+    budget = max(0, limit - (message_length(reserve_text, platform) if reserve_text else 0))
+
+    try:
+        validate_message(message, platform, max_length=budget)
+    except TextLimitError:
+        pass
+    else:
+        return _fit_auxiliary_fields(fitted, platform)
+
+    summary = _text(fitted.get("summary", "")).strip()
+    cta = _text(fitted.get("cta", "")).strip()
+    for candidate in (summary + "\n\n" + cta if summary and cta else "",
+                      summary):
+        candidate = candidate.strip()
+        if not candidate:
+            continue
+        try:
+            validate_message(candidate, platform, max_length=budget)
+        except TextLimitError:
+            continue
+        fitted["message"] = candidate
+        fitted["_fittedFrom"] = "summary"
+        return _fit_auxiliary_fields(fitted, platform)
+
+    fitted["message"] = fit_message(message, platform, max_length=budget)
+    fitted["_fittedFrom"] = "truncated-message"
+    return _fit_auxiliary_fields(fitted, platform)
+
+
