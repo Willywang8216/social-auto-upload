@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import sqlite3
+
 import pytest
 
-from myUtils import knowledge_context as K
+from myUtils import knowledge_context as K, knowledge_index
 
 PROFILE = {"slug": "sw", "default_language": "zh-Hant"}
 MEDIA = {"topic": "肛交前該怎麼準備"}
@@ -14,10 +16,44 @@ def _hit(text: str, score: float = 0.6, title: str = "潮吹") -> dict:
     return {"text": text, "score": score, "title": title}
 
 
-def _wire(monkeypatch, tmp_path, hits, *, captured=None, embed=None):
-    """Point the module at a throwaway db and stub the network and the index."""
+def _wire(
+    monkeypatch,
+    tmp_path,
+    hits,
+    *,
+    captured=None,
+    embed=None,
+    seed=True,
+    seed_lang="zh-Hant",
+    seed_profile="sw",
+):
+    """Point the module at a throwaway db and stub the network and the index.
+
+    The db is seeded through the real ``ensure_schema``/``upsert_document`` so
+    the "does this brand+language have anything?" gate is genuinely exercised
+    rather than monkeypatched away.
+    """
     db = tmp_path / "db.sqlite"
-    db.touch()
+    if seed:
+        conn = sqlite3.connect(db)
+        knowledge_index.ensure_schema(conn)
+        knowledge_index.upsert_document(
+            conn,
+            page_id="page-1",
+            profile=seed_profile,
+            lang=seed_lang,
+            title="既有文章",
+            url=None,
+            published_at=None,
+            summary="summary",
+            chunks=["既有的內容片段"],
+            vectors=[[0.1, 0.2]],
+            model="test-model",
+        )
+        conn.commit()
+        conn.close()
+    else:
+        db.touch()
     monkeypatch.delenv("SAU_RAG_CONTEXT", raising=False)
     monkeypatch.setattr(K, "_db_path", lambda *_args, **_kwargs: db)
     monkeypatch.setattr(
@@ -165,3 +201,23 @@ def test_block_respects_its_budget(monkeypatch, tmp_path):
 )
 def test_index_language_mapping(value, expected):
     assert K.index_language(value) == expected
+
+
+def test_a_language_with_no_indexed_rows_never_embeds(monkeypatch, tmp_path):
+    """No rows for the pair means no network call - not a wasted round trip."""
+
+    def must_not_embed(*_args, **_kwargs):
+        raise AssertionError("embed() must not be called when the index is empty for the pair")
+
+    _wire(monkeypatch, tmp_path, [_hit("準備工作")], embed=must_not_embed, seed_lang="zh-Hant")
+
+    assert K.related_material(PROFILE, "en", {"topic": "anal sex preparation"}) == ""
+
+
+def test_brand_with_no_rows_never_embeds(monkeypatch, tmp_path):
+    def must_not_embed(*_args, **_kwargs):
+        raise AssertionError("embed() must not be called for an unindexed brand")
+
+    _wire(monkeypatch, tmp_path, [_hit("準備工作")], embed=must_not_embed, seed_profile="nw")
+
+    assert K.related_material(PROFILE, "zh-Hant", MEDIA) == ""

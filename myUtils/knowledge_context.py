@@ -125,6 +125,22 @@ def _is_metadata(text: str) -> bool:
     return bool(_METADATA.match(text or ""))
 
 
+def _has_rows(conn: sqlite3.Connection, key: str, lang: str) -> bool:
+    """True when the index holds anything at all for this brand + language.
+
+    Checked before embedding: an unbranded or unindexed profile would otherwise
+    pay a network round trip to learn that there is nothing to recall.
+    """
+    try:
+        row = conn.execute(
+            f"select 1 from {knowledge_index.TABLE} where profile = ? and lang = ? limit 1",
+            (key, lang),
+        ).fetchone()
+    except sqlite3.Error:
+        return False
+    return row is not None
+
+
 def related_material(
     profile: dict,
     language,
@@ -151,13 +167,6 @@ def related_material(
     if not query:
         return ""
 
-    try:
-        vectors = llm_client.embed([query], timeout=EMBED_TIMEOUT_SECONDS)
-    except Exception:  # noqa: BLE001 - retrieval must never break generation
-        return ""
-    if not vectors or not vectors[0]:
-        return ""
-
     path = _db_path(db_path)
     try:
         if not path.exists():
@@ -166,11 +175,20 @@ def related_material(
     except sqlite3.Error:
         return ""
     try:
-        hits = knowledge_index.search(
-            conn, profile=key, lang=lang, query_vector=vectors[0], k=max(k * 3, k)
-        )
-    except Exception:  # noqa: BLE001 - a missing/empty index is not an error here
-        return ""
+        if not _has_rows(conn, key, lang):
+            return ""
+        try:
+            vectors = llm_client.embed([query], timeout=EMBED_TIMEOUT_SECONDS)
+        except Exception:  # noqa: BLE001 - retrieval must never break generation
+            return ""
+        if not vectors or not vectors[0]:
+            return ""
+        try:
+            hits = knowledge_index.search(
+                conn, profile=key, lang=lang, query_vector=vectors[0], k=max(k * 3, k)
+            )
+        except Exception:  # noqa: BLE001 - a missing/empty index is not an error here
+            return ""
     finally:
         conn.close()
 
