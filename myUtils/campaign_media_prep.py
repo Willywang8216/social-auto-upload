@@ -600,7 +600,6 @@ def prepare_campaign_media_artifacts(
 
         # Concat intro/outro for videos before watermarking
         if _is_video_file(source_path) and (intro_paths or outro_paths):
-            concat_parts = intro_paths + [str(source_path)] + outro_paths
             concat_output = media_pipeline.prepare_campaign_artifact_path(
                 campaign_id,
                 source_path,
@@ -608,7 +607,17 @@ def prepare_campaign_media_artifacts(
                 generation=generation,
             )
             try:
-                media_pipeline.concat_videos(concat_parts, concat_output, runner=_bounded_media_runner)
+                # stitch_videos, not concat_videos: a warning clip is not shot in
+                # the post's geometry or with its audio, and the concat demuxer
+                # silently adopts the first file's parameters - it wrote a
+                # 2574x3218 file from a 1080x1906 post and exited 0 doing it.
+                media_pipeline.stitch_videos(
+                    source_path,
+                    concat_output,
+                    lead=intro_paths,
+                    tail=outro_paths,
+                    runner=_bounded_media_runner,
+                )
                 source_path = concat_output
                 publish_path = concat_output
             except Exception as exc:

@@ -246,6 +246,142 @@ def concat_videos(
     return output
 
 
+STITCH_STILL_SECONDS = 3.0
+_STITCH_IMAGE_SUFFIXES = frozenset({".png", ".jpg", ".jpeg", ".webp", ".bmp"})
+
+
+def probe_video_stream(path: str | Path, *, runner=run_subprocess) -> dict:
+    """Geometry and audio shape of a video (or a still image).
+
+    Needed before stitching: parts whose streams disagree cannot simply be
+    pasted together.
+    """
+    source = str(Path(path).expanduser())
+    result = runner(
+        [
+            FFPROBE_COMMAND, "-v", "error",
+            "-show_entries",
+            "stream=codec_type,width,height,r_frame_rate,pix_fmt,sample_rate,channels",
+            "-of", "json", source,
+        ],
+        capture_output=True,
+        text=True,
+    )
+    payload = json.loads(getattr(result, "stdout", "") or "{}")
+    streams = payload.get("streams") or []
+    video = next((s for s in streams if s.get("codec_type") == "video"), {})
+    audio = next((s for s in streams if s.get("codec_type") == "audio"), {})
+    try:
+        numerator, _, denominator = str(video.get("r_frame_rate") or "30/1").partition("/")
+        fps = float(numerator) / float(denominator or 1)
+    except (TypeError, ValueError, ZeroDivisionError):
+        fps = 30.0
+    return {
+        "has_video": bool(video),
+        "width": int(video.get("width") or 0),
+        "height": int(video.get("height") or 0),
+        "fps": fps if fps > 0 else 30.0,
+        "pix_fmt": video.get("pix_fmt") or "yuv420p",
+        "has_audio": bool(audio),
+        "sample_rate": int(audio.get("sample_rate") or 48000),
+        "channels": int(audio.get("channels") or 2),
+    }
+
+
+def stitch_videos(
+    reference: str | Path,
+    output_path: str | Path,
+    *,
+    lead: Sequence[str | Path] = (),
+    tail: Sequence[str | Path] = (),
+    still_seconds: float = STITCH_STILL_SECONDS,
+    runner=run_subprocess,
+) -> Path:
+    """Join ``lead`` + ``reference`` + ``tail`` into one file that actually plays.
+
+    ``concat_videos`` streams the demuxer output with ``-c copy``, and the
+    concat demuxer adopts the *first* input's stream parameters for everything
+    that follows. A warning clip is shot nothing like a post - the NW asset is
+    2574x3218 with no audio track, posts are 1080x1906 stereo - so that join
+    exits 0, reports no error, and writes a corrupt file: the reference footage
+    is reinterpreted in the warning clip's geometry, and the ``-c copy`` failure
+    path never fires because ffmpeg considered the command a success.
+
+    Every part is therefore re-encoded to the reference's geometry first, and
+    stills are given a duration so they can be joined at all. Concat with
+    ``-c copy`` afterwards is then safe, and is fast because all the heavy
+    encoding has already happened per part.
+    """
+    import shutil
+
+    parts = [Path(p).expanduser() for p in [*lead, reference, *tail]]
+    if not parts:
+        raise ValueError("stitch_videos requires at least one input file")
+    output = Path(output_path).expanduser().resolve()
+    output.parent.mkdir(parents=True, exist_ok=True)
+    if len(parts) == 1:
+        shutil.copy2(str(parts[0]), str(output))
+        return output
+
+    anchor_part = parts[len(lead)]
+    target = probe_video_stream(anchor_part, runner=runner)
+    if not target["has_video"] or not target["width"] or not target["height"]:
+        raise ValueError(f"cannot read video geometry from {anchor_part}")
+    width, height, fps = target["width"], target["height"], target["fps"]
+    sample_rate = target["sample_rate"] if target["has_audio"] else 48000
+    channels = target["channels"] if target["has_audio"] else 2
+    layout = "mono" if channels == 1 else "stereo"
+
+    with tempfile.TemporaryDirectory(prefix="sau-stitch-") as workdir:
+        normalised: list[str] = []
+        for index, part in enumerate(parts):
+            if not part.exists():
+                raise FileNotFoundError(str(part))
+            still = part.suffix.lower() in _STITCH_IMAGE_SUFFIXES
+            has_audio = False if still else probe_video_stream(part, runner=runner)["has_audio"]
+            destination = str(Path(workdir) / f"part{index:02d}.mp4")
+            command = [FFMPEG_COMMAND, "-y"]
+            if still:
+                command += ["-loop", "1", "-t", f"{still_seconds:.3f}"]
+            command += ["-i", str(part)]
+            if not has_audio:
+                # The warning clip is silent; a stream-less segment cannot be
+                # concatenated with a segment that has one.
+                command += ["-f", "lavfi", "-i", f"anullsrc=r={sample_rate}:cl={layout}"]
+            command += [
+                "-map", "0:v:0",
+                "-map", "0:a:0" if has_audio else "1:a:0",
+                "-vf",
+                f"scale={width}:{height}:force_original_aspect_ratio=decrease,"
+                f"pad={width}:{height}:(ow-iw)/2:(oh-ih)/2,setsar=1,"
+                f"fps={fps:.6g},format=yuv420p",
+                "-c:v", "libx264", "-preset", "veryfast", "-crf", "20", "-pix_fmt", "yuv420p",
+                "-c:a", "aac", "-ar", str(sample_rate), "-ac", str(channels),
+                "-shortest", destination,
+            ]
+            runner(command, capture_output=True, text=True)
+            normalised.append(destination)
+
+        list_path = Path(workdir) / "parts.txt"
+        list_path.write_text(
+            "".join(f"file '{p.replace(chr(39), chr(39) + chr(92) + chr(92) + chr(39) + chr(39))}'\n"
+                    for p in normalised),
+            encoding="utf-8",
+        )
+        runner(
+            [
+                FFMPEG_COMMAND, "-y",
+                "-f", "concat", "-safe", "0",
+                "-i", str(list_path),
+                "-c", "copy", "-movflags", "+faststart",
+                str(output),
+            ],
+            capture_output=True,
+            text=True,
+        )
+    return output
+
+
 def _parse_timestamp(value) -> float:
     """Parse a timestamp expressed as float seconds or ``"HH:MM:SS[.fraction]"``."""
     if isinstance(value, (int, float)):
