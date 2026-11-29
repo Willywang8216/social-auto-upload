@@ -28,6 +28,14 @@ ops_note() {
   printf '[%s] ops %s: %s\n' "$(date -u +%FT%TZ)" "$JOB" "$*" >>"$LOG" 2>/dev/null || true
 }
 
+# Several jobs mount $ROOT/.env read-only and read it as uid 1000. Anything
+# that rewrites it as root (a root shell, a restore, an editor run under sudo)
+# leaves it root:600 and every one of those jobs dies with PermissionError -
+# which cron discards. Record the cause where it will actually be seen instead
+# of leaving a silent outage behind.
+if [[ -e "$ROOT/.env" && ! -r "$ROOT/.env" ]]; then
+  ops_note ".env is NOT readable by uid $(id -u); every job that mounts it will fail. Fix: sudo chown 1000:1000 $ROOT/.env && sudo chmod 600 $ROOT/.env"
+fi
 ops_image() {
   local runtime worker recorded revision built
   runtime="$(docker inspect --format '{{.Image}}' social-auto-upload)"
