@@ -960,7 +960,14 @@ def embed(
     ).strip()
     if requests is None:
         raise RuntimeError("requests is required for embeddings")
-    endpoints = _resolve_endpoints(api_base_url, api_key, resolved_model)
+    # A dedicated embedding endpoint is preferred over walking the chat pool:
+    # most chat gateways are chat-only, and every dead hop before the working
+    # one adds seconds to each retrieval query, not just to a bulk index run.
+    endpoints = _resolve_endpoints(
+        api_base_url or os.environ.get("SAU_LLM_EMBED_API_BASE_URL") or None,
+        api_key or os.environ.get("SAU_LLM_EMBED_API_KEY") or None,
+        resolved_model,
+    )
 
     def _parse(payload) -> list[list[float]] | None:
         """``data[].embedding`` in input order, or None when the reply is unusable."""
@@ -1010,6 +1017,15 @@ def embed(
             if int(getattr(response, "status_code", 0) or 0) in (404, 405):
                 # No embeddings route on this gateway (a chat-only proxy).
                 raise RuntimeError(f"no /v1/embeddings route on {base_url}")
+            if int(getattr(response, "status_code", 0) or 0) >= 400:
+                # raise_for_status() keeps the body to itself, which turns a
+                # 4xx into an opaque "Unprocessable Entity" and hides the one
+                # detail that explains it (bad model, oversized batch, ...).
+                detail = getattr(response, "text", "") or ""
+                raise RuntimeError(
+                    f"HTTP {getattr(response, 'status_code', '?')} from {base_url}: "
+                    f"{detail.strip()[:300] or '<empty body>'}"
+                )
             response.raise_for_status()
             vectors = _parse(response.json())
             if vectors is None:

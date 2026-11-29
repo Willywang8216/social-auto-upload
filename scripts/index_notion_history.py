@@ -199,6 +199,40 @@ def _print_plan(planned: list[tuple], *, profile: str, db_path: Path,
 # ---------------------------------------------------------------------------
 # write
 # ---------------------------------------------------------------------------
+_EMBED_PACING_SECONDS = 2.0
+
+
+def _embed_with_retry(texts, *, model: str, attempts: int = 5, base_delay: float = 5.0):
+    """Embed one batch, riding out rate limits instead of aborting the whole run.
+
+    The embedder is a single pinned gateway now, so a bare ``embed()`` call has no
+    second endpoint to fall back to: one HTTP 429 used to kill a twenty-minute
+    index build halfway through a profile. Back off and retry; the batch is
+    idempotent and ``upsert_document`` replaces a page's chunks wholesale.
+    """
+    import time
+
+    delay = base_delay
+    for attempt in range(1, attempts + 1):
+        try:
+            vectors = llm_client.embed(texts, model=model)
+            # The gateway answers 422 (not 429) once a burst exceeds its quota,
+            # and a 47-page profile is ~60 back-to-back batches. Pace them.
+            time.sleep(_EMBED_PACING_SECONDS)
+            return vectors
+        except Exception as exc:  # noqa: BLE001 - retry any transport/gateway error
+            if attempt == attempts:
+                raise
+            print(
+                f"embedding batch failed (attempt {attempt}/{attempts}), "
+                f"retrying in {delay:.0f}s: {str(exc)[:140]}",
+                file=sys.stderr,
+            )
+            time.sleep(delay)
+            delay = min(delay * 2, 60.0)
+    raise RuntimeError("unreachable")
+
+
 def _write(planned: list[tuple], *, args, db_path: Path) -> int:
     """Embed every chunk and upsert each page (one transaction per page)."""
     model = _embedding_model()
@@ -214,7 +248,9 @@ def _write(planned: list[tuple], *, args, db_path: Path) -> int:
                 continue
             vectors: list[list[float]] = []
             for start in range(0, len(chunks), args.batch):
-                vectors.extend(llm_client.embed(chunks[start:start + args.batch], model=model))
+                vectors.extend(
+                    _embed_with_retry(chunks[start:start + args.batch], model=model)
+                )
             if len(vectors) != len(chunks):
                 # Never let upsert_document(zip()) pair a vector with the wrong
                 # text: the mismatch is an upstream bug, not something to pad.
