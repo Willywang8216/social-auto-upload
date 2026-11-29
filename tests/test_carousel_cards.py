@@ -239,5 +239,39 @@ class RenderingTests(unittest.TestCase):
             self.assertEqual(len(second), len(slides))
 
 
+class LongParagraphSplitTests(unittest.TestCase):
+    """A body that will not fit its card must be split by the planner.
+
+    Real Notion articles carry single paragraphs of 1000-3000 characters, and
+    the renderer refuses a body it cannot lay out (RepurposeError
+    ``body_overflow``) rather than truncating it. Planning must therefore bound
+    every body before rendering.
+    """
+
+    def _article(self):
+        para = ("This sentence is repeated to build a deliberately long paragraph. " * 40).strip()
+        return "Short title here.\n\n" + para + "\n\nFinal call to action."
+
+    def test_long_paragraph_becomes_bounded_slides(self) -> None:
+        article = self._article()
+        slides = carousel_cards.plan_slides(article, max_slides=8)
+        self.assertLessEqual(len(slides), 8)
+        self.assertEqual(slides[0]["role"], "title")
+        self.assertEqual(slides[-1]["role"], "action")
+        for index, slide in enumerate(slides):
+            self.assertLessEqual(len(slide["body"]), carousel_cards.MAX_BODY_CHARS, index)
+            if index:
+                # Splitting must never invent text.
+                self.assertIn(slide["body"], article, index)
+
+    def test_split_helper_prefers_sentence_boundaries(self) -> None:
+        block = "First sentence here. Second sentence here. Third one."
+        pieces = carousel_cards._split_long(block, limit=25)
+        self.assertGreater(len(pieces), 1)
+        for piece in pieces:
+            self.assertLessEqual(len(piece), 25)
+            self.assertIn(piece, block)
+
+
 if __name__ == "__main__":
     unittest.main()

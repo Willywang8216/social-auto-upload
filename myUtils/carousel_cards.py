@@ -132,6 +132,36 @@ def _sample(blocks, slots):
     return chosen
 
 
+#: The most body text that reliably fits one 1080x1350 card at the proven font
+#: sizes. Real Notion articles run to single paragraphs of 2000+ characters,
+#: and a card whose body will not fit raises RepurposeError('body_overflow')
+#: rather than truncating. So the planner has to split *before* rendering.
+MAX_BODY_CHARS = 600
+_TERMINATORS = ".!?。！？…"
+
+
+def _split_long(block, limit=MAX_BODY_CHARS):
+    """Split one paragraph into consecutive pieces of at most ``limit`` chars.
+
+    Cuts prefer a sentence end, then a space, then a hard cut - every piece is a
+    contiguous substring of its paragraph, so the never-paraphrase rule holds.
+    """
+    text = str(block).strip()
+    pieces = []
+    while len(text) > limit:
+        window = text[:limit]
+        cut = max((window.rfind(ch) for ch in _TERMINATORS), default=-1)
+        take = cut + 1 if cut >= 0 else 0
+        if not take:
+            space = window.rfind(" ")
+            take = space if space > 0 else limit
+        pieces.append(text[:take].strip())
+        text = text[take:].strip()
+    if text:
+        pieces.append(text)
+    return [piece for piece in pieces if piece]
+
+
 def plan_slides(article_text, *, max_slides=8):
     """Turn article prose into an ordered slide list.
 
@@ -140,6 +170,11 @@ def plan_slides(article_text, *, max_slides=8):
     sentence, clipped), the middle slides alternate ``explanation`` / ``example``
     with one *verbatim* paragraph each, and the last slide is the ``action``
     carrying the article's final paragraph.
+
+    Paragraphs longer than ``MAX_BODY_CHARS`` become continuation slides instead
+    of being handed to the renderer, which would refuse them. ``max_slides``
+    wins over completeness: it trims continuation pieces, never the title or the
+    closing action.
 
     A single-paragraph article yields only its title card: repeating that
     paragraph as an action body would duplicate text rather than add a step.
@@ -154,15 +189,26 @@ def plan_slides(article_text, *, max_slides=8):
     slides = [{'role': 'title', 'title': _clip(_first_sentence(blocks[0])), 'body': ''}]
     if len(blocks) < 2 or max_slides < 2:
         return slides
+
     middle = _sample(blocks[1:-1], max_slides - 2)
-    for position, block in enumerate(middle):
+    pieces = [piece for block in middle for piece in _split_long(block)]
+    action = _split_long(blocks[-1])
+    # Earlier pieces of the final paragraph can be ordinary slides; the closing
+    # one must stay last so the CTA survives the cap.
+    if len(action) > 1:
+        pieces.extend(action[:-1])
+    room = max_slides - 2
+    if len(pieces) > room:
+        pieces = pieces[:room]
+    for position, piece in enumerate(pieces):
         slides.append({
             'role': ROLE_CYCLE[position % len(ROLE_CYCLE)],
-            'title': _clip(_first_sentence(block)),
-            'body': block,
+            'title': _clip(_first_sentence(piece)),
+            'body': piece,
         })
-    last = blocks[-1]
-    slides.append({'role': 'action', 'title': _clip(_first_sentence(last)), 'body': last})
+    slides.append({'role': 'action',
+                   'title': _clip(_first_sentence(action[-1])),
+                   'body': action[-1]})
     return slides[:max_slides]
 
 
