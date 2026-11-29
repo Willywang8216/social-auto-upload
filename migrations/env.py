@@ -29,7 +29,12 @@ load_repo_env()
 config = context.config
 
 if config.config_file_name is not None:
-    fileConfig(config.config_file_name)
+    # fileConfig() disables every logger that already exists by default, which
+    # silences the whole application for any process that loads this env module
+    # (a full test session does exactly that: afterwards myUtils.* logged
+    # nothing at all). Migrations must configure their own logging, not switch
+    # everyone else's off.
+    fileConfig(config.config_file_name, disable_existing_loggers=False)
 
 # No declarative metadata: this project is pre-ORM. Alembic still happily
 # runs raw-SQL migrations with target_metadata=None.

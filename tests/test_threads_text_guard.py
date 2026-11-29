@@ -78,6 +78,11 @@ def test_trim_is_logged_with_hashes_for_the_audit_trail():
     handler = _Grab(level=logging.WARNING)
     target = logging.getLogger(pp.__name__)
     previous_level = target.level
+    previous_disabled = target.disabled
+    # Logger.disabled is checked before any handler, so a logger disabled by an
+    # earlier test (fileConfig) emits nothing at all - the empty capture this
+    # assertion used to see. Clear it and restore it like the level.
+    target.disabled = False
     target.addHandler(handler)
     target.setLevel(logging.WARNING)
     try:
@@ -87,6 +92,7 @@ def test_trim_is_logged_with_hashes_for_the_audit_trail():
     finally:
         target.removeHandler(handler)
         target.setLevel(previous_level)
+        target.disabled = previous_disabled
 
     messages = " ".join(captured)
     assert "threads text guard: dropped 1 contact line" in messages
