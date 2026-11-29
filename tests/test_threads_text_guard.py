@@ -55,3 +55,14 @@ def test_message_that_is_only_a_contact_block_is_never_emptied():
     payload = {}
     assert _threads_publishable_text(WITH_EMAIL, payload=payload) == WITH_EMAIL
     assert payload == {}
+
+
+def test_trim_is_logged_with_hashes_for_the_audit_trail(caplog):
+    import logging
+    from myUtils import prepared_publishers as pp
+    payload = {}
+    text = "\n\n".join([BODY, CTA, WITH_EMAIL])
+    with caplog.at_level(logging.WARNING, logger=pp.logger.name if hasattr(pp.logger, "name") else None):
+        pp._threads_publishable_text(text, payload=payload)
+    messages = " ".join(record.getMessage() for record in caplog.records)
+    assert "threads text guard: dropped 1 contact line" in messages

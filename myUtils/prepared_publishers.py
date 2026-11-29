@@ -122,6 +122,12 @@ def _threads_publishable_text(message: str, *, payload: dict | None = None) -> s
     text = re.sub(r"\n{3,}", "\n\n", "\n".join(kept)).strip()
     if not text:
         return original
+    logger.warning(
+        "threads text guard: dropped %d contact line(s), %d->%d chars; "
+        "original_sha256=%s sent_sha256=%s dropped=%r",
+        len(dropped), len(original), len(text),
+        hashlib.sha256(original.encode("utf-8")).hexdigest()[:16],
+        hashlib.sha256(text.encode("utf-8")).hexdigest()[:16], dropped)
     if payload is not None:
         payload["_threadsTextTrim"] = {
             "original": original,
