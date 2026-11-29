@@ -80,6 +80,60 @@ TIKTOK_MAX_CAPTION_CHARS = platform_limits.message_max_chars("tiktok") or 2200
 TIKTOK_ALLOWED_VIDEO_SUFFIXES = {".mp4", ".webm"}
 
 
+
+
+_THREADS_EMAIL = re.compile(r"[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}")
+_THREADS_URL = re.compile(r"https?://[^\s\uff5c|]+")
+_THREADS_LABEL_CHARS = 30
+
+
+def _threads_contact_line(line: str) -> bool:
+    """True when a line is a contact block rather than post prose.
+
+    Evidence (2026-11-29, account itsmenakedwill): the same 407-character copy
+    reached container status ERROR twice, and every variant that dropped the
+    author's contact block reached FINISHED - including variants that kept five
+    links. A bare email alone, and a bare link alone, both published. So Threads
+    rejects a label-plus-links contact block, not links inside sentences.
+    """
+    if _THREADS_EMAIL.search(line):
+        return True
+    urls = _THREADS_URL.findall(line)
+    if len(urls) < 2:
+        return False
+    prose = _THREADS_URL.sub("", line)
+    prose = re.sub(r"[\s\uff5c|\uff1a:\uff0c,\u3002\u3001/()\uff08\uff09\-]+", "", prose)
+    return len(prose) <= _THREADS_LABEL_CHARS
+
+
+def _threads_publishable_text(message: str, *, payload: dict | None = None) -> str:
+    """Return the copy Threads will accept: contact block dropped, prose intact.
+
+    Whole lines are removed. Nothing is ever carved out of a sentence, so a
+    reader never sees a dangling label. The untouched original and the exact
+    dropped lines are recorded on the payload for audit.
+    """
+    original = message
+    dropped = [line for line in message.splitlines()
+               if line.strip() and _threads_contact_line(line)]
+    if not dropped:
+        return original
+    kept = [line for line in message.splitlines() if not _threads_contact_line(line)]
+    text = re.sub(r"\n{3,}", "\n\n", "\n".join(kept)).strip()
+    if not text:
+        return original
+    if payload is not None:
+        payload["_threadsTextTrim"] = {
+            "original": original,
+            "sent": text,
+            "dropped_lines": dropped,
+            "reason": "Threads rejects a contact block (email plus links)",
+        }
+    return text
+
+
+
+
 def _enforce_message_limit(message: str, platform: str, *, payload: dict | None = None,
                            field: str = "message", strict: bool = False, ellipsis: str = "…") -> str:
     """Shared counts; approved recovery copy is rejected, NEVER shortened."""
@@ -2067,7 +2121,9 @@ def publish_threads_sync(account, payload: dict, *, session=None) -> dict:
                                   access_token=access_token, payload=payload, container_id=prior["id"])
         return {**result, "updated_config": config}
     _validate_immutable_media(payload, "threads", config)
-    message = _enforce_message_limit(_payload_message(payload), "threads", payload=payload, ellipsis="")
+    message = _threads_publishable_text(
+        _enforce_message_limit(_payload_message(payload), "threads", payload=payload, ellipsis=""),
+        payload=payload)
     artifacts = payload.get("artifacts") or []
     media = _extract_media(payload)
     if artifacts and not (media["videos"] or media["images"]):
