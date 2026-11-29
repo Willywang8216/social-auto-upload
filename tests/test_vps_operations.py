@@ -190,7 +190,11 @@ def launcher(tmp_path):
 def invoke(launcher, job):
     root, env = launcher
     result = subprocess.run(['bash', str(ROOT / 'scripts/vps-ops.sh'), job], env=env, capture_output=True, text=True, timeout=10)
-    log = Path(env['FAKE_LOG']).read_text()
+    # The fake docker creates its log the first time it is called. A job that
+    # correctly does nothing (a held lock, an existing container) never calls
+    # it, and a missing log is stronger evidence of that than an empty one.
+    log_path = Path(env['FAKE_LOG'])
+    log = log_path.read_text() if log_path.exists() else ''
     return result, log
 
 

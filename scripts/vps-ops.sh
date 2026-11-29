@@ -67,14 +67,18 @@ ops_image() {
   printf '%s\n' "$built"
 }
 
-IMAGE="$(ops_image)"
-[[ "$IMAGE" =~ ^sha256:[0-9a-f]{64}$ ]]
-[[ "$(docker image inspect --format '{{index .Config.Labels "io.sau.operations-tools"}}' "$IMAGE")" == 1 ]]
+# Refuse to replay an orphaned container BEFORE touching images or the overlay:
+# it is the cheapest check, and the refusal must not depend on an image being
+# resolvable (a deploy can leave either in a bad state independently).
 NAME="sau-ops-$JOB"
 if docker container inspect "$NAME" >/dev/null 2>&1; then
   echo "Existing $NAME: reconcile the original container, do not replay." >&2
   exit 75
 fi
+
+IMAGE="$(ops_image)"
+[[ "$IMAGE" =~ ^sha256:[0-9a-f]{64}$ ]]
+[[ "$(docker image inspect --format '{{index .Config.Labels "io.sau.operations-tools"}}' "$IMAGE")" == 1 ]]
 MOUNTS=()
 case "$JOB" in
   watcher|inbox-monitor|pipeline-monitor|inbox-archive|inbox-autopublish)
