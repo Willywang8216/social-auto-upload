@@ -12,8 +12,21 @@ from .files import write_new
 
 
 def timing(slides):
-    # Editorial reading budget, not a claim about universal human reading speed.
-    times = [max(7, math.ceil((len(s['title']) + sum(len(line) for line in s['lines'])) / 4 + 2)) for s in slides]
+    """Per-slide seconds from an editorial reading budget.
+
+    Not a claim about universal reading speed. Accepts either deck shape: the
+    repurpose renderer emits ``lines``, while ``carousel_cards.plan_slides``
+    emits ``body`` - the two were written independently, and indexing only
+    ``lines`` raised a bare KeyError that told the caller nothing.
+    """
+    def _characters(slide):
+        lines = slide.get('lines')
+        if lines is None:
+            body = str(slide.get('body') or '')
+            lines = body.splitlines() or ([body] if body else [])
+        return len(str(slide.get('title') or '')) + sum(len(line) for line in lines)
+
+    times = [max(7, math.ceil(_characters(s) / 4 + 2)) for s in slides]
     if sum(times) < 45:
         times[-1] += 45 - sum(times)
     require(all(t <= 20 for t in times) and 45 <= sum(times) <= 90, 'summary_reading_time_overflow')

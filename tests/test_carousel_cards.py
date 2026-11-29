@@ -273,5 +273,35 @@ class LongParagraphSplitTests(unittest.TestCase):
             self.assertIn(piece, block)
 
 
+class VideoTimingBridgeTests(unittest.TestCase):
+    """repurpose.video.timing() must accept the planner's slide shape.
+
+    The two modules were written independently: the repurpose renderer emits
+    ``lines``, plan_slides emits ``body``. Indexing only ``lines`` raised a bare
+    KeyError, which told a caller nothing about what was wrong.
+    """
+
+    def test_six_planner_slides_stay_within_the_reading_budget(self) -> None:
+        from myUtils.repurpose import video
+
+        slides = [{"role": "explanation", "title": "T", "body": ""} for _ in range(6)]
+        times = video.timing(slides)
+        self.assertEqual(len(times), 6)
+        self.assertEqual(sum(times), 45)
+
+    def test_an_over_long_body_raises_the_documented_error_not_keyerror(self) -> None:
+        from myUtils.repurpose import contracts, video
+
+        slides = [{"role": "action", "title": "T", "body": "x" * 600}]
+        with self.assertRaises(contracts.RepurposeError):
+            video.timing(slides)
+
+    def test_the_lines_shape_still_works(self) -> None:
+        from myUtils.repurpose import video
+
+        slides = [{"title": "T", "lines": []} for _ in range(6)]
+        self.assertEqual(len(video.timing(slides)), 6)
+
+
 if __name__ == "__main__":
     unittest.main()
