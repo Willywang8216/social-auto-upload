@@ -1,12 +1,41 @@
 """Final immutable artifact sets; no raw variants, partial sets or stale merges."""
 from __future__ import annotations
 
+import hashlib
 import json
+import os
+import re
+import shutil
 from pathlib import Path
 from urllib.parse import quote
 
 from myUtils import campaigns, image_compliance, media_compliance, media_pipeline, media_remote_storage, ops_alerts, platform_limits
 from utils.conf_defaults import BASE_DIR
+
+#: Characters a Meta (Threads/Instagram) URL fetch handles without surprises.
+_ASCII_SERVED_NAME = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,120}$")
+
+
+def _ascii_served_path(path: Path) -> Path:
+    """Return a hardlinked copy whose basename is plain ASCII.
+
+    Meta does not fetch a ``/getFile`` URL whose path is percent-encoded
+    non-ASCII: an identical 138 s episode part failed as container ERROR/UNKNOWN
+    while the same bytes under ``ep1-part2-sfw.mp4`` reached FINISHED. Serving a
+    stable ASCII alias keeps the original bytes (same inode, no extra disk) and
+    removes the encoding from the URL entirely.
+    """
+    if _ASCII_SERVED_NAME.match(path.name):
+        return path
+    digest = hashlib.sha256(path.name.encode("utf-8")).hexdigest()[:12]
+    suffix = "".join(ch for ch in path.suffix if ch.isascii() and (ch.isalnum() or ch == "."))
+    alias = path.with_name("media-%s%s" % (digest, suffix or ".bin"))
+    if not alias.exists():
+        try:
+            os.link(path, alias)
+        except OSError:
+            shutil.copy2(path, alias)
+    return alias
 
 
 def served_url(path: Path, public_base_url: str | None = None) -> str | None:
@@ -18,8 +47,9 @@ def served_url(path: Path, public_base_url: str | None = None) -> str | None:
     for name in ("videoFile", "generated", "uploads"):
         root = (Path(BASE_DIR) / name).resolve()
         if path.resolve().is_relative_to(root):
-            relative = path.resolve().relative_to(root).as_posix()
-            return f"{origin}/getFile?filename={quote(relative, safe='/')}"
+            alias = _ascii_served_path(path.resolve())
+            served = alias.resolve().relative_to(root) if alias.resolve().is_relative_to(root) else path.resolve().relative_to(root)
+            return f"{origin}/getFile?filename={quote(served.as_posix(), safe='/')}"
     return None  # Never advertise a basename for a file outside the serving roots.
 
 
