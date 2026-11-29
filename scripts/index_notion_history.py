@@ -246,18 +246,42 @@ def _write(planned: list[tuple], *, args, db_path: Path) -> int:
             if not page_id:
                 print("warning: skipping a row without a page_id", file=sys.stderr)
                 continue
+            kept: list[str] = []
+            dropped: list[int] = []
             vectors: list[list[float]] = []
             for start in range(0, len(chunks), args.batch):
-                vectors.extend(
-                    _embed_with_retry(chunks[start:start + args.batch], model=model)
-                )
-            if len(vectors) != len(chunks):
+                batch = chunks[start:start + args.batch]
+                try:
+                    batch_vectors = _embed_with_retry(batch, model=model)
+                except Exception:
+                    # One chunk the gateway refuses must not cost the whole
+                    # profile - that is how 1,821 chunks collapsed to 299. Fall
+                    # back to embedding this batch one chunk at a time and keep
+                    # everything that works, reporting what did not.
+                    for offset, chunk in enumerate(batch):
+                        try:
+                            vectors.append(
+                                _embed_with_retry([chunk], model=model, attempts=2)[0]
+                            )
+                            kept.append(chunk)
+                        except Exception:
+                            dropped.append(start + offset)
+                    continue
+                kept.extend(batch)
+                vectors.extend(batch_vectors)
+            if len(vectors) != len(kept):
                 # Never let upsert_document(zip()) pair a vector with the wrong
                 # text: the mismatch is an upstream bug, not something to pad.
                 raise RuntimeError(
                     f"embedding count mismatch for {page_id}: "
-                    f"{len(chunks)} chunks vs {len(vectors)} vectors"
+                    f"{len(kept)} chunks vs {len(vectors)} vectors"
                 )
+            if not kept:
+                print(
+                    f"warning: no embeddable chunks for {page_id}; skipping page",
+                    file=sys.stderr,
+                )
+                continue
             written += knowledge_index.upsert_document(
                 conn,
                 page_id=page_id,
@@ -267,12 +291,16 @@ def _write(planned: list[tuple], *, args, db_path: Path) -> int:
                 url=row.get("url"),
                 published_at=row.get("published_at"),
                 summary=knowledge_index.core_claim_summary(text, limit=40),
-                chunks=chunks,
+                chunks=kept,
                 vectors=vectors,
                 model=model,
             )
             pages += 1
-            print(f"{len(chunks):>6} chunks  {lang:<8}  {_row_title(row)[:TITLE_WIDTH]}")
+            note = f"  ({len(dropped)} unembeddable skipped)" if dropped else ""
+            print(
+                f"{len(kept):>6} chunks  {lang:<8}  "
+                f"{_row_title(row)[:TITLE_WIDTH]}{note}"
+            )
     finally:
         conn.close()
     print(f"indexed {written} chunks from {pages} pages into {db_path} (model {model})")
