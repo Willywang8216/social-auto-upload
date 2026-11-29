@@ -29,12 +29,22 @@ ops_note() {
 }
 
 # Several jobs mount $ROOT/.env read-only and read it as uid 1000. Anything
-# that rewrites it as root (a root shell, a restore, an editor run under sudo)
-# leaves it root:600 and every one of those jobs dies with PermissionError -
-# which cron discards. Record the cause where it will actually be seen instead
-# of leaving a silent outage behind.
+# that rewrites it as root - a root shell, a restore, "sudo -e" - leaves it
+# root:600, and every one of those jobs then dies with PermissionError, which
+# cron discards. That happened four times across 2026-11-28/29 and each time the
+# whole ops chain stopped until someone happened to look.
+#
+# root:600 can never be intentional here: uid 1000 has to read the file for the
+# pipeline to run at all. So repair it instead of only describing it, and record
+# the repair - or an inability to perform it - in the job log.
 if [[ -e "$ROOT/.env" && ! -r "$ROOT/.env" ]]; then
-  ops_note ".env is NOT readable by uid $(id -u); every job that mounts it will fail. Fix: sudo chown 1000:1000 $ROOT/.env && sudo chmod 600 $ROOT/.env"
+  ops_note ".env is not readable by uid $(id -u); repairing ownership"
+  if sudo -n chown 1000:1000 "$ROOT/.env" 2>/dev/null \
+     && sudo -n chmod 600 "$ROOT/.env" 2>/dev/null; then
+    ops_note ".env ownership repaired to 1000:1000 600"
+  else
+    ops_note ".env could NOT be repaired; ops jobs will fail until: sudo chown 1000:1000 $ROOT/.env && sudo chmod 600 $ROOT/.env"
+  fi
 fi
 ops_image() {
   local runtime worker recorded revision built
