@@ -23,7 +23,7 @@ from pathlib import Path
 from utils.conf_defaults import BASE_DIR
 
 from myUtils import campaigns as campaign_store
-from myUtils import content_language, llm_client
+from myUtils import content_language, content_rating, llm_client
 from myUtils import media_pipeline
 from myUtils import media_prep
 from myUtils import media_remote_storage
@@ -373,6 +373,31 @@ def _resolve_file_record_path(file_record_id: int, db_path: Path) -> str | None:
     return None
 
 
+def _nsfw_warning_lead(profile_settings: dict, source_path, request_data: dict, *, resolve) -> list[str]:
+    """The warning asset to put in front of this media, or ``[]``.
+
+    It is gated on the *media's* rating, not on the profile: NW and SW both
+    publish SFW posts as well, and an NSFW warning card in front of those would
+    be exactly the cross-contamination this pipeline exists to prevent. The
+    rating is derived from the media itself, so a per-request flag can only
+    make it stricter, never hide it.
+    """
+    warning_id = (profile_settings or {}).get("nsfwWarning")
+    if not warning_id or not _is_video_file(source_path):
+        return []
+    rating = content_rating.rating_for_media(
+        [str(source_path)], explicit=(request_data or {}).get("sfwFlag")
+    )
+    if rating != content_rating.RATING_NSFW:
+        return []
+    path = resolve(int(warning_id))
+    if not path:
+        raise media_compliance.MediaPreparationError(
+            "NSFW warning asset cannot be restored"
+        )
+    return [path]
+
+
 def _resolve_ai_config(profile: profile_registry.Profile) -> dict:
     """Resolve AI service config from profile settings. Returns None values if not configured; callers fall back to env vars."""
     ai_services = (profile.settings or {}).get("aiServices") or []
@@ -598,8 +623,18 @@ def prepare_campaign_media_artifacts(
         publish_path = source_path
         artifact_kind = None
 
+        # A warning card belongs on NSFW media only. The same profile publishes
+        # SFW posts as well - the filenames carry the rating - and putting an
+        # NSFW warning in front of those is precisely the cross-contamination
+        # this pipeline exists to prevent. The asset is chosen per profile in
+        # settings["nsfwWarning"], and the rating is derived from the media
+        # itself so a per-post flag can never water it down.
+        warning_lead = _nsfw_warning_lead(
+            profile_settings, source_path, request_data, resolve=_resolve_aux_path
+        )
+
         # Concat intro/outro for videos before watermarking
-        if _is_video_file(source_path) and (intro_paths or outro_paths):
+        if _is_video_file(source_path) and (warning_lead or intro_paths or outro_paths):
             concat_output = media_pipeline.prepare_campaign_artifact_path(
                 campaign_id,
                 source_path,
@@ -614,7 +649,7 @@ def prepare_campaign_media_artifacts(
                 media_pipeline.stitch_videos(
                     source_path,
                     concat_output,
-                    lead=intro_paths,
+                    lead=warning_lead + intro_paths,
                     tail=outro_paths,
                     runner=_bounded_media_runner,
                 )
