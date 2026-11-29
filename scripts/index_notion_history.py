@@ -134,7 +134,25 @@ def _row_title(row: dict) -> str:
     return str(row.get("title") or row.get("page_id") or "").strip()
 
 
-def _fetch_rows(db_id: str, limit: int) -> tuple[list[dict], int]:
+TEACHING_STATUS_PROPERTY_ENV = "SAU_NOTION_TEACHING_STATUS_PROPERTY"
+TEACHING_STATUS_VALUE_ENV = "SAU_NOTION_TEACHING_STATUS_VALUE"
+
+
+def _history_filter(profile: str) -> tuple[str | None, str]:
+    """Which property/value means "already published" for this brand.
+
+    NW and SW share the scheduler's ``publish`` column. The Teaching database
+    marks a piece as live in 網站狀態 (its 狀態 column tracks the writing
+    lifecycle instead), so a single hard-coded status silently indexes nothing.
+    """
+    if profile == "teaching":
+        prop = (os.environ.get(TEACHING_STATUS_PROPERTY_ENV) or "網站狀態").strip()
+        value = (os.environ.get(TEACHING_STATUS_VALUE_ENV) or "已發布").strip()
+        return prop, value
+    return None, accessors.FINISHED_PUBLISHED
+
+
+def _fetch_rows(db_id: str, limit: int, profile: str = "") -> tuple[list[dict], int]:
     """Already-published rows, plus the count of scaffolding skipped.
 
     A history index has to read 完成已發佈, not the scheduler's 完成未發佈.
@@ -145,20 +163,27 @@ def _fetch_rows(db_id: str, limit: int) -> tuple[list[dict], int]:
     accessor = accessors.NotionAccessor()
     kept: list[dict] = []
     skipped = 0
-    for row in accessor.fetch_pending_rows(db_id, status=accessors.FINISHED_PUBLISHED):
+    property_name, status = _history_filter(profile)
+    for row in accessor.fetch_pending_rows(
+        db_id, status=status, property_name=property_name
+    ):
         if limit and len(kept) >= limit:
             break
         if not accessors.is_publishable(row):
             # Prompts / site settings: operator scaffolding, never content.
             skipped += 1
             continue
-        if not str(row.get("content") or "").strip():
-            # The article lives in the page body; the first rich_text property
-            # is usually empty, which is why every published row looked blank.
-            try:
-                row["content"] = accessor.fetch_page_text(str(row.get("page_id") or ""))
-            except Exception:  # noqa: BLE001 - one unreadable page must not stop the run
-                row["content"] = ""
+        # The article lives in the page body. The first rich_text property is
+        # either blank (NW/SW) or worse, a relation index - the Teaching
+        # database puts "候選（未核實）：..." in 關聯候選, which is metadata,
+        # not prose. Read the body and keep whichever is genuinely longer, so a
+        # one-line property can never stand in for a 4,000-character article.
+        try:
+            body = accessor.fetch_page_text(str(row.get("page_id") or ""))
+        except Exception:  # noqa: BLE001 - one unreadable page must not stop the run
+            body = ""
+        if len(body.strip()) > len(str(row.get("content") or "").strip()):
+            row["content"] = body
         kept.append(row)
     return kept, skipped
 
@@ -362,7 +387,7 @@ def _parse_args(argv=None) -> argparse.Namespace:
 def _run(args: argparse.Namespace) -> int:
     db_id = _db_id(args.profile)
     db_path = _resolve_db_path(args.db_path)
-    rows, skipped = _fetch_rows(db_id, args.limit)
+    rows, skipped = _fetch_rows(db_id, args.limit, args.profile)
     if not rows:
         print(f"nothing to index: no publishable rows in the {args.profile} database")
         return 2

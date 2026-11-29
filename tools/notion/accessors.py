@@ -89,10 +89,22 @@ class NotionAccessor:
             raise NotionError(f"Notion API unreachable: {exc}") from exc
 
     # ---- schema ------------------------------------------------------
-    def publish_property(self, db_id: str) -> tuple[str, str]:
-        """Return (property_name, type) for the database's publish column."""
+    def publish_property(self, db_id: str, *, name: str | None = None) -> tuple[str, str]:
+        """Return (property_name, type) for the database's publish column.
+
+        ``name`` overrides the guesswork. The Teaching database marks
+        publication in 網站狀態 rather than the 狀態 column the candidate list
+        finds first, and there is no option spelled 完成未發佈 to fall back on.
+        """
         db = self._request("GET", f"/databases/{db_id}")
         props = db.get("properties") or {}
+        if name:
+            spec = props.get(name)
+            if spec is None:
+                raise NotionError(
+                    f"property {name!r} not found in database {db_id}; "
+                    f"properties: {sorted(props)}")
+            return name, str(spec.get("type") or "")
         for name in _PUBLISH_PROPERTY_CANDIDATES:
             if name in props:
                 return name, str(props[name].get("type") or "")
@@ -108,7 +120,8 @@ class NotionAccessor:
             f"properties: {sorted(props)}")
 
     # ---- rows --------------------------------------------------------
-    def fetch_pending_rows(self, db_id: str, *, status: str = FINISHED_UNPUBLISHED) -> list[dict]:
+    def fetch_pending_rows(self, db_id: str, *, status: str = FINISHED_UNPUBLISHED,
+                           property_name: str | None = None) -> list[dict]:
         """Pages whose publish column equals ``status``.
 
         The name is historical: the scheduler asks for 完成未發佈 (ready to go).
@@ -118,7 +131,12 @@ class NotionAccessor:
         all, which is exactly what the index CLI did until this parameter
         existed.
         """
-        name, ptype = self.publish_property(db_id)
+        # Only pass the override when there is one: callers and tests that stub
+        # publish_property keep working unchanged for the default path.
+        if property_name:
+            name, ptype = self.publish_property(db_id, name=property_name)
+        else:
+            name, ptype = self.publish_property(db_id)
         condition = {
             "property": name,
             "select": {"equals": status},
