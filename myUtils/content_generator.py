@@ -16,7 +16,7 @@ from pathlib import Path
 from typing import Iterator
 
 from utils.conf_defaults import BASE_DIR, default_db_path
-from myUtils import platform_limits, youtube_links
+from myUtils import knowledge_context, platform_limits, youtube_links
 
 DB_PATH = default_db_path()
 
@@ -694,6 +694,20 @@ Return ONLY a JSON object with "message" field."""
         links = youtube_links.links_for_generation(profile, context or {})
         user_prompt = youtube_links.sanitize_text(user_prompt, allowed_links=links)
         user_prompt += "\n\n" + youtube_links.generation_instruction(links)
+
+    # What this brand already published, in exactly this language, as reference.
+    # Empty when the index holds nothing for the pair, and never raises: recall
+    # is a bonus and must not be able to stop a post from being written.
+    try:
+        knowledge_block = knowledge_context.related_material(
+            profile,
+            language or profile.get("default_language"),
+            media_info,
+        )
+    except Exception:  # noqa: BLE001 - recall is never worth losing a draft
+        knowledge_block = ""
+    if knowledge_block:
+        user_prompt = f"{user_prompt}\n\n{knowledge_block}"
 
     return system_prompt, user_prompt
 
