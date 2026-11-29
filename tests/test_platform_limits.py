@@ -140,7 +140,7 @@ class FallbackNetworkCoverageTests(unittest.TestCase):
         from myUtils import sociamonials_fallback as sm
 
         self.assertEqual(sm.NETWORK_MAX_VIDEO_SECONDS.get("in"), 900.0)
-        self.assertEqual(sm.NETWORK_MAX_VIDEO_SECONDS.get("thrd"), 300.0)
+        self.assertEqual(sm.NETWORK_MAX_VIDEO_SECONDS.get("thrd"), 240.0)
         self.assertEqual(sm.NETWORK_MAX_VIDEO_SECONDS.get("tw"), 140.0)
 
 

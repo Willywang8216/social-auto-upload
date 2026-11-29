@@ -29,7 +29,7 @@ def test_live_constraints_tighten_but_never_raise_native_limits(monkeypatch):
     assert "fixture-secret-not-in-context" not in repr(context)
     context = bridge.constraints_from_verification(verified(video_bytes=9_000_000_000, video_seconds=900), platform="threads")
     assert context["video_limits"]["max_bytes"] == 1_000_000_000
-    assert context["video_limits"]["max_seconds"] == 300
+    assert context["video_limits"]["max_seconds"] == 240
     read.assert_called_once()
 
 

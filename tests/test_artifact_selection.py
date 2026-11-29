@@ -76,7 +76,7 @@ class SelectVideosForPlatformTests(unittest.TestCase):
         self.assertEqual([a["id"] for a in selected], [1])
 
     def test_all_split_parts_are_returned_in_order(self) -> None:
-        items = [_video(1), _part(10, 1, 3, 300), _part(11, 2, 3, 300), _part(12, 3, 3, 300)]
+        items = [_video(1), _part(10, 1, 3, 240), _part(11, 2, 3, 240), _part(12, 3, 3, 240)]
         selected = sau_backend._select_videos_for_platform(items, "threads")
         self.assertEqual([a["id"] for a in selected], [10, 11, 12])
 
@@ -85,9 +85,9 @@ class SelectVideosForPlatformTests(unittest.TestCase):
             _video(1),
             _part(10, 1, 2, 140),
             _part(11, 2, 2, 140),
-            _part(20, 1, 3, 300),
-            _part(21, 2, 3, 300),
-            _part(22, 3, 3, 300),
+            _part(20, 1, 3, 240),
+            _part(21, 2, 3, 240),
+            _part(22, 3, 3, 240),
         ]
         # Threads cap 300s picks the 300s bucket, never mixing in the 140s one.
         self.assertEqual(
@@ -103,9 +103,9 @@ class SelectVideosForPlatformTests(unittest.TestCase):
     def test_platform_only_uses_parts_it_planned(self) -> None:
         items = [
             _video(1),
-            _part(10, 1, 3, 300, split_for=["threads"]),
-            _part(11, 2, 3, 300, split_for=["threads"]),
-            _part(12, 3, 3, 300, split_for=["threads"]),
+            _part(10, 1, 3, 240, split_for=["threads"]),
+            _part(11, 2, 3, 240, split_for=["threads"]),
+            _part(12, 3, 3, 240, split_for=["threads"]),
         ]
         # YouTube never asked for a split -> it keeps the full video.
         self.assertEqual(
@@ -122,9 +122,9 @@ class ArtifactPartGroupsTests(unittest.TestCase):
     def test_split_video_becomes_one_group_per_part(self) -> None:
         artifacts = [
             _video(1),
-            _part(10, 1, 3, 300),
-            _part(11, 2, 3, 300),
-            _part(12, 3, 3, 300),
+            _part(10, 1, 3, 240),
+            _part(11, 2, 3, 240),
+            _part(12, 3, 3, 240),
             {
                 "id": 4,
                 "source_file_record_id": 7,
@@ -207,8 +207,8 @@ class ArtifactPartGroupsTests(unittest.TestCase):
     def test_payload_drops_raw_and_picks_videos_per_source(self) -> None:
         artifacts = [
             _video(1),
-            _part(2, 1, 2, 300),
-            _part(3, 2, 2, 300),
+            _part(2, 1, 2, 240),
+            _part(3, 2, 2, 240),
             {
                 "id": 9,
                 "source_file_record_id": 9,

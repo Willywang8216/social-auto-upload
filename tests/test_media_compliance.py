@@ -123,7 +123,7 @@ def test_limits_account_transport_and_permissions():
     for value in (True, 0, math.nan, math.inf):
         with pytest.raises(ValueError):
             prep.effective_limits("threads", limits={"max_seconds": value})
-    assert prep.effective_limits("threads", limits={"max_seconds": 900})["max_seconds"] == 300
+    assert prep.effective_limits("threads", limits={"max_seconds": 900})["max_seconds"] == 240
 
 
 def test_geometry_preserves_framing_and_tightens_x_canvas():

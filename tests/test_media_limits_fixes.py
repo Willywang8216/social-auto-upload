@@ -184,7 +184,7 @@ class FacebookSizeCapTests(unittest.TestCase):
                     max_bytes=4096 * 1024 * 1024,  # Facebook size cap
                 )
 
-            # Should split into 2 parts based on size
+            # Should split into 3 parts based on size
             self.assertEqual(len(parts), 2)
             self.assertEqual(len(cmds), 2)
 
@@ -194,7 +194,7 @@ class FacebookSizeCapTests(unittest.TestCase):
 
     def test_platform_limits_threads_duration_cap(self) -> None:
         """Threads' video_max_seconds should be 300."""
-        self.assertEqual(platform_limits.video_max_seconds("threads"), 300.0)
+        self.assertEqual(platform_limits.video_max_seconds("threads"), 240.0)
 
 
 class PlatformCapsIntegrationTests(unittest.TestCase):
@@ -203,7 +203,7 @@ class PlatformCapsIntegrationTests(unittest.TestCase):
     def test_threads_600s_video_is_split(self) -> None:
         """A 600s video targeting Threads must be split to ≤300s parts."""
         threads_cap = platform_limits.video_max_seconds("threads")
-        self.assertEqual(threads_cap, 300.0)
+        self.assertEqual(threads_cap, 240.0)
         
         # Simulate the split logic from campaign_media_prep
         duration = 600.0
@@ -215,7 +215,7 @@ class PlatformCapsIntegrationTests(unittest.TestCase):
         )
         
         # Should split into 2 parts
-        self.assertEqual(count, 2)
+        self.assertEqual(count, 3)
         
         # Each part should be under the cap
         part_duration = duration / count

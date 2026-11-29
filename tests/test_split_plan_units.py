@@ -69,7 +69,7 @@ class SplitPlanUnitTests(unittest.TestCase):
         plans = _plan_for(duration=600.0, size_bytes=1000, platforms={"threads"})
         # Read the cap rather than hardcoding it, so the plan and the table
         # cannot drift apart.
-        self.assertIn((300.0, float(platform_limits.media_max_mb("threads"))), plans)
+        self.assertIn((240.0, float(platform_limits.media_max_mb("threads"))), plans)
 
 
 class ProbeFailureIsNotSilentTests(unittest.TestCase):

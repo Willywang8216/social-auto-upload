@@ -727,7 +727,7 @@ class PreparedPublisherTests(unittest.TestCase):
                     )
         message = str(ctx.exception)
         self.assertIn("813", message)
-        self.assertIn("300", message)
+        self.assertIn("240", message)
         # Fail fast: no container-create or status API call is made.
         self.assertEqual(session.calls, [])
 

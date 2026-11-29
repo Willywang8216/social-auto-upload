@@ -204,7 +204,7 @@ class DurationVariantTests(unittest.TestCase):
         limit = media_prep.resolve_duration_limit_seconds(
             ["threads", "instagram", "youtube"]
         )
-        self.assertEqual(limit, 300.0)
+        self.assertEqual(limit, 240.0)
 
     def test_resolve_duration_limit_none_for_unknown_only(self) -> None:
         self.assertIsNone(media_prep.resolve_duration_limit_seconds([]))
