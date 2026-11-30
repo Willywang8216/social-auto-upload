@@ -345,7 +345,13 @@ def map_intent(payload: Mapping[str, Any], *, network: str, message: str,
             _fail("first_comment", f"is not documented on {network}")
         validate_text(first_comment, network, field="first_comment")
     if top.get("alt_text") and (media_kind != "image" or network in {"in", "gmb", "yt", "tiktok"}):
-        _fail("alt_text", "would be ignored on this destination/media route")
+        # Losing alt text has to be a decision, not an accident. The caller opts in
+        # per payload (worker.py 73b8c00); without that opt-in the operator still
+        # gets the review prompt, with it the field is dropped on this route only.
+        if payload.get("acceptAltTextLoss") is True:
+            top.pop("alt_text", None)
+        else:
+            _fail("alt_text", "would be ignored on this destination/media route")
     if top.get("video_thumbnail_url") and (media_kind != "video" or network not in THUMBNAIL_NETWORKS):
         _fail("video_thumbnail_url", "would be ignored on this destination/media route")
 
