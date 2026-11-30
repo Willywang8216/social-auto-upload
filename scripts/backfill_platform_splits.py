@@ -166,6 +166,21 @@ def _fetch_to_local(url: str, campaign_id: int) -> Path | None:
         return None
 
 
+def _part_interval(duration: float, index: int, count: int) -> tuple[float, float]:
+    """The exact source slice ``media_prep.split_into`` cut for this part.
+
+    ``split_into`` divides uniformly: ``part_len = duration / count`` and cuts
+    part N with ``-ss (N-1)*part_len -t part_len``. Writing that slice is what
+    makes a part dispatchable - a part with no recorded interval is refused by
+    ``media_compliance.select_prepared_parts`` and by the TikTok/backup guards.
+    """
+    if count < 1 or duration <= 0:
+        raise ValueError("cannot derive a split interval without duration and parts")
+    part_len = duration / count
+    start = (index - 1) * part_len
+    return round(start, 3), round(min(index * part_len, duration), 3)
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--campaign", type=int)
@@ -235,6 +250,7 @@ def main() -> int:
             continue
         created = []
         for index, part in enumerate(parts, start=1):
+            start_seconds, end_seconds = _part_interval(duration, index, len(parts))
             artifact = media_remote_storage.upload_artifact(
                 part, campaign_id=campaign_id, artifact_subdir="videos"
             )
@@ -261,6 +277,10 @@ def main() -> int:
                             "part_index": index,
                             "part_count": len(parts),
                             "split_for": [args.platform],
+                            "source_start_seconds": start_seconds,
+                            "source_end_seconds": end_seconds,
+                            "source_interval_start_seconds": 0.0,
+                            "source_interval_end_seconds": round(duration, 3),
                         }
                     ),
                     campaign_id,
