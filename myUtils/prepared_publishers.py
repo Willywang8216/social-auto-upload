@@ -751,6 +751,23 @@ def _normalize_public_url(url: str) -> str:
     )
 
 
+def _approved_sha(artifact: dict) -> str:
+    """The digest of the approved bytes, wherever the artifact records it.
+
+    Aliases of one medium are carried by two artifact rows (the watermarked
+    original and its published copy); one may record the digest in its
+    metadata and the other at the top level. An absent digest proves nothing,
+    so only two *known* and different digests are a conflict.
+    """
+    metadata = artifact.get("metadata") or {}
+    for value in (metadata.get("sha256"), artifact.get("sha256"),
+                  metadata.get("checksum"), artifact.get("checksum")):
+        text = str(value or "").strip().lower()
+        if text:
+            return text
+    return ""
+
+
 def _extract_media(payload: dict) -> dict[str, list[dict]]:
     """Preserve exact identity, alt text and cover metadata; exclude TXT/WAV."""
     from myUtils.publish_media_guard import is_context_artifact, is_support_artifact, media_kind
@@ -776,7 +793,8 @@ def _extract_media(payload: dict) -> dict[str, list[dict]]:
         if prior is None:
             items_by_key[key] = item
         elif public_url and not prior.get("public_url"):
-            if (prior.get("metadata") or {}).get("sha256") != metadata.get("sha256"):
+            prior_sha, item_sha = _approved_sha(prior), _approved_sha(item)
+            if prior_sha and item_sha and prior_sha != item_sha:
                 raise PreparedPublishError("Media aliases refer to different approved bytes", retryable=False)
             prior["public_url"] = public_url
     result = {"images": [], "videos": [], "covers": []}

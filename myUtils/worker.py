@@ -2146,7 +2146,7 @@ def _account_unpublishable(account) -> str | None:
 _BASE_DIR_ALIASES_ENV = "SAU_BASE_DIR_ALIASES"
 _HOST_BASE_DIRS_ENV = "SAU_HOST_BASE_DIRS"
 _CONTAINER_BASE_DIRS_ENV = "SAU_CONTAINER_BASE_DIRS"
-_DEFAULT_HOST_BASE_DIRS = ("/home/will/social-auto-upload",)
+_DEFAULT_HOST_BASE_DIRS = ("/home/will/social-auto-upload", "/repo")
 _DEFAULT_CONTAINER_BASE_DIRS = ("/app",)
 
 
@@ -2534,7 +2534,9 @@ def _ensure_artifact_paths_local(payload: dict, *, db_path: Path) -> None:
                 facts = media_restore.restore_artifact(path, registered, sources, db_path=db_path, total_deadline=remaining)
                 artifact.update(sha256=facts["sha256"], size_bytes=facts["size_bytes"])
                 if registered.get("campaign_id") is not None:
-                    artifact.update(id=registered["id"], campaign_id=registered["campaign_id"])
+                    artifact["campaign_id"] = registered["campaign_id"]
+                    if registered.get("id") is not None:
+                        artifact["id"] = registered["id"]
                     artifact.setdefault("metadata", {}).update(sha256=facts["sha256"], size_bytes=facts["size_bytes"])
                 elif registered.get("file_record_id") is not None:
                     artifact["file_record_id"] = registered["file_record_id"]
@@ -3317,7 +3319,12 @@ def _make_x_browser_delivery_observer(payload: dict, target: jobs.Target):
 
 def _materialise_publish_media(payload: dict, target: jobs.Target, *, db_path: Path) -> None:
     from myUtils import media_integrity, media_restore, publish_media_guard as guard
-    if not payload.get("artifacts") and not target.file_ref.startswith("campaign_post:") and target.file_ref not in {"text", "text-only"}:
+    if (
+        not payload.get("artifacts")
+        and not target.file_ref.startswith(("campaign_post:", "notion:"))
+        and target.file_ref not in {"text", "text-only"}
+        and str(payload.get("source") or "").strip().lower() != "notion"
+    ):
         refs = payload.get("threadFileRefs") or [target.file_ref]
         artifacts = []
         for ref in refs:
