@@ -617,9 +617,20 @@ def _media_kind(path: str) -> str:
     return "image" if suffix in _IMAGE_SUFFIXES else "video" if suffix in _VIDEO_SUFFIXES else ""
 
 
+def _declared_digest(artifact: Mapping[str, Any], metadata: Mapping[str, Any]) -> str:
+    """The declared content digest, wherever the artifact records it."""
+    for value in (metadata.get("sha256"), artifact.get("sha256"),
+                  metadata.get("checksum"), artifact.get("checksum")):
+        text = str(value or "").strip().lower()
+        if text:
+            return text
+    return ""
+
+
 def collect_media(payload: Mapping[str, Any] | None, media_paths: Sequence[str] | None = None) -> list[dict[str, Any]]:
     """Preserve all declared media in order; exclude only explicit context files."""
     items = []
+    seen: set[tuple[str, str]] = set()
     artifacts = (payload or {}).get("artifacts") or []
     if not isinstance(artifacts, (list, tuple)):
         raise SociamonialsFallbackError("Artifacts must be an ordered list")
@@ -644,6 +655,15 @@ def collect_media(payload: Mapping[str, Any] | None, media_paths: Sequence[str] 
             if kind != "image":
                 raise SociamonialsFallbackError("A declared video thumbnail must be an image")
             kind = "thumbnail"
+        alias_key = (local or public, _declared_digest(artifact, metadata))
+        if alias_key in seen:
+            # One medium declared twice: the watermarked original and its published
+            # alias share a path and a digest. Counting both made
+            # _required_capabilities demand "carousel" for a single image, which no
+            # Bluesky profile grants, so the fallback leg died as "configuration"
+            # instead of publishing.
+            continue
+        seen.add(alias_key)
         items.append({"local_path": local or None, "public_url": public or None, "kind": kind,
                       "metadata": dict(metadata), "artifact": dict(artifact)})
     if not artifacts:
