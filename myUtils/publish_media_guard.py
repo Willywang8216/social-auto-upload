@@ -117,6 +117,25 @@ def _is_prepared(metadata: dict) -> bool:
     return bool(metadata.get("preparation_policy_version") or metadata.get("sha256"))
 
 
+def _prepared_by_policy(metadata: dict) -> bool:
+    """True only when a preparation policy actually produced these bytes.
+
+    A bare ``sha256`` only means the artifact *has* a digest - every registered
+    artifact does. Treating that as "prepared" made the TikTok watermark gate
+    demand an unwatermarked marker from raw sources that never carried one, so a
+    genuinely unwatermarked original was refused as though it were watermarked.
+    """
+    return bool(metadata.get("preparation_policy_version"))
+
+
+def _declares_watermark(artifact: dict) -> bool:
+    """A watermark claim anywhere in the artifact's identity, not just its kind."""
+    for key in ("artifact_kind", "local_path"):
+        if "watermarked" in str(artifact.get(key) or "").lower():
+            return True
+    return False
+
+
 def _has_derived_identity(artifact: dict) -> bool:
     """Legacy part identity is independent of current policy/checksum evidence."""
     metadata = artifact.get("metadata") or {}
@@ -146,7 +165,7 @@ def _validate_artifact(artifact: dict, platform: str, account_config: dict | Non
     metadata = artifact.get("metadata") or {}
     source = _local_source(artifact)
     image = media_kind(artifact) == "image"
-    if platform == "tiktok" and _is_prepared(metadata) and metadata.get("unwatermarked") is not True:
+    if platform == "tiktok" and _prepared_by_policy(metadata) and metadata.get("unwatermarked") is not True:
         raise compliance.MediaPreparationError("TikTok requires the prepared unwatermarked variant")
     _verified_source(artifact, source, required=_is_prepared(metadata))
     expected = media_integrity.expected_sha256(artifact)
@@ -273,9 +292,9 @@ def prepare_payloads(payload: dict, *, platform: str, account_config: dict | Non
         source, metadata = _local_source(original), original.get("metadata") or {}
         image = media_kind(original) == "image"
         _verified_source(original, source, required=_is_prepared(metadata))
-        if platform == "tiktok" and ("watermarked" in str(original.get("artifact_kind") or "")
+        if platform == "tiktok" and (_declares_watermark(original)
                 or metadata.get("unwatermarked") is False
-                or (_is_prepared(metadata) and metadata.get("unwatermarked") is not True)):
+                or (_prepared_by_policy(metadata) and metadata.get("unwatermarked") is not True)):
             raise compliance.MediaPreparationError("TikTok requires the unwatermarked source variant")
         needs_prepare = True
         if _is_prepared(metadata) or _has_derived_identity(original):
