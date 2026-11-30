@@ -72,10 +72,13 @@ def configure_request(accounts, platforms, request_data: dict, *, settings=None,
     request = dict(request_data)
     adapter = backup_preparation.adapter
     contexts, warnings = {}, {}
+    managed_platforms = set()
     for account in accounts:
         if account.platform not in platforms or getattr(account, "enabled", True) in (False, 0):
             continue
         primary = adapter.prefers_sociamonials(account, platform=account.platform)
+        if primary:
+            managed_platforms.add(account.platform)
         if not adapter.is_enabled():
             if primary:
                 raise media_compliance.MediaPreparationError("Configured primary backup is disabled or unavailable")
@@ -93,6 +96,12 @@ def configure_request(accounts, platforms, request_data: dict, *, settings=None,
     verified_platforms = {account.platform for account in accounts if account.id in contexts}
     backup_platforms = (platform_limits.backup_compatible_platforms(request) | verified_platforms) & set(platforms)
     request["_backupCompatiblePlatforms"] = sorted(backup_platforms)
+    if managed_platforms and request.get("acceptAltTextLoss") is not True:
+        # Pointing a platform at the managed provider is itself the decision to
+        # live with that route's limits. Without recording it here, every
+        # alt-text-bearing post to such a platform parks in review forever
+        # (sociamonials_policy refuses alt text it cannot carry).
+        request["acceptAltTextLoss"] = True
     request["_preparationAccountConfigs"] = _preparation_account_configs_for_accounts(accounts, platforms)
     images = _image_preparation_limits_for_accounts(accounts, platforms, request.get("_imagePreparationLimits"),
                                                    backup_compatible_platforms=backup_platforms)
