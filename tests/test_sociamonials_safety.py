@@ -384,13 +384,24 @@ def test_context_artifacts_are_not_uploaded_and_mixed_media_cannot_be_dropped(im
 
 @pytest.mark.parametrize("mode", ["multiple-videos", "excess-images", "only-context"])
 def test_every_declared_part_is_required_not_just_first(video, image, tmp_path, mode):
+    def distinct_parts(source, count):
+        # Repeating one artifact dict is a single medium declared twice, which
+        # collect_media collapses on (path, digest). A payload that really
+        # declares several parts supplies several files, so each copy gets its
+        # own path (the suffix decides the media kind) and the same bytes.
+        payload = media_payload(source)
+        for index in range(1, count):
+            suffix = Path(str(source)).suffix
+            copy = tmp_path / f"declared-part-{index}{suffix}"
+            copy.write_bytes(Path(str(source)).read_bytes())
+            payload["artifacts"] += media_payload(copy)["artifacts"]
+        return payload
+
     session = ContractSession()
     if mode == "multiple-videos":
-        payload = media_payload(video)
-        payload["artifacts"] *= 2
+        payload = distinct_parts(video, 2)
     elif mode == "excess-images":
-        payload = media_payload(image)
-        payload["artifacts"] *= 5
+        payload = distinct_parts(image, 5)
     else:
         path = tmp_path / "support.txt"
         path.write_text("Internal", encoding="utf-8")
