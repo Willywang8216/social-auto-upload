@@ -1066,6 +1066,12 @@ def _put_bytes(session: Any, url: str, local_path: Path, *, start: int, size: in
         return etag, stream.digest.hexdigest()
 
 
+# Headers the provider may require on the media PUT. We set both ourselves and
+# neither carries a credential, so honouring them cannot leak anything; every
+# other header (authorization, cookie, x-*) stays refused.
+_SAFE_GRANT_HEADERS = {"content-type", "content-length"}
+
+
 def _validate_grant(grant: Mapping[str, Any], *, ws: str, kind: str, size: int) -> None:
     if (not _workspace_int(grant.get("upload_id")) or _workspace_int(grant.get("workspace_registration_id")) != _workspace_int(ws)
             or grant.get("method") != "PUT" or grant.get("media_type") != kind or grant.get("mode") not in {"single", "multipart"}
@@ -1078,8 +1084,12 @@ def _validate_grant(grant: Mapping[str, Any], *, ws: str, kind: str, size: int) 
     except (ValueError, TypeError):
         raise SociamonialsFallbackError("Saved upload grant expired or has no verified expiry; reconcile without allocating a new upload", details={"retrySafe": False}) from None
     required = grant.get("required_headers")
-    if not isinstance(required, Mapping) or any(str(key).lower() != "content-type" for key in required):
-        raise SociamonialsFallbackError("Upload grant requests unsupported headers; no credentials will be forwarded", details={"retrySafe": False})
+    unexpected = (sorted({str(key).lower() for key in required} - _SAFE_GRANT_HEADERS)
+                  if isinstance(required, Mapping) else [])
+    if not isinstance(required, Mapping) or unexpected:
+        raise SociamonialsFallbackError(
+            "Upload grant requests unsupported headers; no credentials will be forwarded",
+            details={"retrySafe": False, "unexpectedHeaders": unexpected})
     if grant["mode"] == "multipart":
         part_size, count = grant.get("part_size_bytes"), grant.get("part_count")
         if type(part_size) is not int or part_size <= 0 or type(count) is not int or not 1 <= count <= MAX_UPLOAD_PARTS or count != math.ceil(size / part_size):
