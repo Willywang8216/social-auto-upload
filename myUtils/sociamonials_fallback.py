@@ -1084,9 +1084,19 @@ def _validate_grant(grant: Mapping[str, Any], *, ws: str, kind: str, size: int) 
     except (ValueError, TypeError):
         raise SociamonialsFallbackError("Saved upload grant expired or has no verified expiry; reconcile without allocating a new upload", details={"retrySafe": False}) from None
     required = grant.get("required_headers")
-    unexpected = (sorted({str(key).lower() for key in required} - _SAFE_GRANT_HEADERS)
-                  if isinstance(required, Mapping) else [])
-    if not isinstance(required, Mapping) or unexpected:
+    # The provider may express this as a mapping of header->value, as a plain
+    # sequence of header names, or omit it entirely. Normalise all three, then
+    # refuse anything outside the two headers this process sets itself.
+    if required is None:
+        names = set()
+    elif isinstance(required, Mapping):
+        names = {str(key).lower() for key in required}
+    elif isinstance(required, (list, tuple, set, frozenset)):
+        names = {str(item).lower() for item in required}
+    else:
+        names = {"<unparsable:%s>" % type(required).__name__}
+    unexpected = sorted(names - _SAFE_GRANT_HEADERS)
+    if unexpected:
         raise SociamonialsFallbackError(
             "Upload grant requests unsupported headers; no credentials will be forwarded",
             details={"retrySafe": False, "unexpectedHeaders": unexpected})
