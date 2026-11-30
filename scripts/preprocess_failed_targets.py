@@ -38,7 +38,17 @@ RUNTIME_FIELDS = {"_db_path", "_delivery", "_save_checkpoint", "_telegramDeliver
 # Refreshes during a long encode are not a changed publishing intent. AFTER
 # planning the full config is fingerprinted, so a later token change is stale.
 _REFRESH_FIELDS = {"accesstokenexpiresat", "tokenexpiresat", "lastautorefreshat", "lastrefreshat",
-                   "lastrefresherror", "reconnectalertedat", "tokenupdatedat", "refreshtokenexpiresat"}
+                   "lastrefresherror", "reconnectalertedat", "tokenupdatedat", "refreshtokenexpiresat",
+                   # The worker maintenance tick refreshes credentials every few minutes. Those
+                   # writes are not a change of publishing intent, but a long encode spans several
+                   # ticks, so omitting them made the guard reject its own maintenance churn.
+                   "accesstokenupdatedat", "credentialrevision", "lasttokenselfcheckat",
+                   "nativecredentialcheckedat", "nativecredentialstate", "nativecredentialerror",
+                   "nativecredentialwarning", "nativepublisherror", "tokenselfcheckfailures",
+                   "lasttokenselfcheckerror", "tokenselfcheckerror"}
+# Account columns the maintenance tick rewrites on the same schedule. `status` and `auth_type`
+# stay guarded on purpose: a disabled or reauthorised account must still abort the preparation.
+_ACCOUNT_RUNTIME_FIELDS = {"last_checked_at"}
 
 
 def _digest(value) -> str:
@@ -54,6 +64,8 @@ def _preparation_intent(state: dict) -> str:
     account["config_policy"] = {k: v for k, v in config.items()
         if not is_secret_key(k) and re.sub(r"[^a-z0-9]", "", k.lower()) not in _REFRESH_FIELDS
         and not k.startswith("_maintenance")}
+    for field in _ACCOUNT_RUNTIME_FIELDS:
+        account.pop(field, None)
     return _digest({**state, "account": account})
 
 
