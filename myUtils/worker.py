@@ -3160,6 +3160,22 @@ PREPARED_PUBLISHER_REGISTRY: dict[str, Callable[..., Awaitable[None]]] = {
 }
 
 
+def _is_text_only_page(payload: dict, platform: str, target) -> bool:
+    """A page-only job (a Notion row) publishes text, not media.
+
+    A ``notion:`` target carries a page id, not a file: its payload holds the
+    message and no artifacts at all. Dispatch used to fall through to the
+    browser uploaders, which demand local media, so every text-only Notion post
+    failed with "Dispatch requires validated local media" even though the blog
+    publisher only ever needed the message.
+    """
+    if payload.get("artifacts") or platform not in PREPARED_PUBLISHER_REGISTRY:
+        return False
+    if str(payload.get("source") or "").strip().lower() == "notion":
+        return True
+    return str(getattr(target, "file_ref", "") or "").startswith("notion:")
+
+
 async def _run_prepared_campaign_upload(
     platform: str,
     payload: dict,
@@ -3521,7 +3537,8 @@ async def default_executor(platform: str, payload: dict, target: jobs.Target) ->
 
     structured_account = _resolve_structured_account(target.account_ref, db_path=db_path)
     canonical_account_file = _resolve_account_path(target.account_ref, db_path=db_path)
-    if (payload.get("campaignId") and payload.get("campaignPostId")) or (
+    if (payload.get("campaignId") and payload.get("campaignPostId")) or _is_text_only_page(
+            payload, platform, target) or (
             structured_account is not None and platform in PREPARED_PUBLISHER_REGISTRY
             and (payload.get("preparedPart") or payload.get("preparedPost")
                  or any(isinstance(a, dict) and str(a.get("artifact_kind") or "").startswith("prepared_")
