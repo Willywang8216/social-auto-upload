@@ -94,7 +94,7 @@ services:
       retries: 3
       start_period: 60s
     ports:
-      - "5409:5409"
+      - "127.0.0.1:5409:5409"
     volumes:
       - ./videoFile:/app/videoFile
       - ./uploads:/app/uploads
@@ -176,7 +176,7 @@ services:
       POSTGRES_PASSWORD: sau
       POSTGRES_DB: sau
     ports:
-      - "5433:5432"
+      - "127.0.0.1:5433:5432"
     volumes:
       - sau_pgdata:/var/lib/postgresql/data
     healthcheck:
