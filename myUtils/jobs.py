@@ -23,7 +23,7 @@ target execution on top of it.
 
 from __future__ import annotations
 
-from sau_core import timeframe
+from sau_core import routing, timeframe
 
 import os
 import copy
@@ -2373,7 +2373,7 @@ def prepare_owned_publication(target_id: int, *, lease_token: str, source_payloa
         account_id = int(row["account_ref"].split(":", 1)[1])
         account = profiles.get_account(account_id, db_path=db_path)
         config = account.config or {}
-        backup = str(config.get("publishingProvider") or "direct") == "sociamonials"
+        backup = routing.is_managed(config)
         workspace_id = job["workspace_id"]
     source_spec, source_admission = admission.prepare_job_spec(source_spec, workspace_id=workspace_id, db_path=db_path,
         backup_verifications=backup_verifications)

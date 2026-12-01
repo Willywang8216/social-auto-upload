@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import copy
 
+from sau_core import routing
 from myUtils import backup_preparation, media_compliance, platform_limits, prepared_publishers
 from myUtils.secret_redaction import redact_text
 
@@ -215,7 +216,7 @@ def ensure_destination_ready(account, *, settings=None, db_path, payload=None, s
     """
     from myUtils import publish_readiness, native_destinations, media_restore
     from myUtils import native_authorization
-    if str((account.config or {}).get("publishingProvider") or "direct").lower() == "direct":
+    if routing.is_native(account.config or {}):
         native_destinations.assert_effective_destination(account.platform, account.config, payload)
     result = publish_readiness.destination_readiness(account, settings, db_path=db_path)
     if result["ready"]:

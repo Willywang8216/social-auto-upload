@@ -36,6 +36,7 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable, Protocol
 
 from utils.conf_defaults import BASE_DIR
+from sau_core import routing
 from myUtils import jobs, platform_limits
 from myUtils import bundle_social
 from myUtils import campaign_prep
@@ -549,7 +550,7 @@ class PublishWorker:
         # Managed TikTok uses the existing workspace agent, not a copied
         # native OAuth token. Optional backup leaves native refresh unchanged.
         if (platform == "tiktok"
-                and str(config.get("publishingProvider") or "direct").strip().lower() == "sociamonials"
+                and routing.is_managed(config)
                 and sociamonials_fallback.prefers_sociamonials(account, platform=platform)):
             return False
 
@@ -1478,7 +1479,7 @@ class PublishWorker:
         delivery.select_backup(payload)
         settings = profile_registry.get_profile(job.profile_id, db_path=self._db_path).settings if job.profile_id else None
         if not receipt:
-            if not payload.get("_prerequisites_checked") or str((account.config or {}).get("publishingProvider") or "direct") != "sociamonials":
+            if not payload.get("_prerequisites_checked") or not routing.is_managed(account.config or {}):
                 prepared = await self._prepare_before_dispatch(target, job, payload, backup=True)
                 if isinstance(prepared, (PreparationCompleted, PreparationDeferred)):
                     return True  # Released for preparation, NOT delivery success.
