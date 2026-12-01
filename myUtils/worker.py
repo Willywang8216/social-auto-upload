@@ -36,7 +36,7 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable, Protocol
 
 from utils.conf_defaults import BASE_DIR
-from sau_core import routing
+from sau_core import adapters, routing
 from myUtils import jobs, platform_limits
 from myUtils import bundle_social
 from myUtils import campaign_prep
@@ -2587,6 +2587,130 @@ def _publish_date_for_target(target: jobs.Target) -> "datetime | int":
     return schedule_at
 
 
+# ----------------------------- browser dispatch -----------------------------
+# One function per browser-backed platform plus one table keyed by platform.
+# The table is the point: the if/elif chain this replaces let "is this platform
+# supported?" and "which uploader runs?" be answered by different code, so a
+# new platform could be queued but only fail at dispatch. Bodies are the same
+# code the branches held, moved verbatim.
+
+
+async def _browser_xiaohongshu(request: adapters.UploadRequest) -> None:
+    from uploader.xiaohongshu_uploader.main import XiaoHongShuVideo
+
+    app = XiaoHongShuVideo(
+        title=request.title,
+        file_path=str(request.file_path),
+        tags=request.tags,
+        publish_date=request.schedule_at,
+        account_file=str(request.account_file),
+    )
+    await app.main()
+
+
+async def _browser_tencent(request: adapters.UploadRequest) -> None:
+    from uploader.tencent_uploader.main import TencentVideo
+
+    app = TencentVideo(
+        request.title,
+        str(request.file_path),
+        request.tags,
+        request.schedule_at,
+        str(request.account_file),
+        request.category,
+        request.is_draft,
+    )
+    await app.main()
+
+
+async def _browser_douyin(request: adapters.UploadRequest) -> None:
+    from uploader.douyin_uploader.main import DouYinVideo
+
+    app = DouYinVideo(
+        title=request.title,
+        file_path=str(request.file_path),
+        tags=request.tags,
+        publish_date=request.schedule_at,
+        account_file=str(request.account_file),
+        thumbnail_landscape_path=request.thumbnail_path or None,
+        productLink=request.product_link,
+        productTitle=request.product_title,
+    )
+    await app.douyin_upload_video()
+
+
+async def _browser_kuaishou(request: adapters.UploadRequest) -> None:
+    from uploader.ks_uploader.main import KSVideo
+
+    app = KSVideo(
+        title=request.title,
+        file_path=str(request.file_path),
+        tags=request.tags,
+        publish_date=request.schedule_at,
+        account_file=str(request.account_file),
+    )
+    await app.main()
+
+
+async def _browser_twitter(request: adapters.UploadRequest) -> None:
+    from uploader.twitter_uploader.main import TwitterThreadVideo
+
+    ordered_thread_files = list(request.thread_file_paths) or (
+        [request.file_path] if request.file_path else []
+    )
+    if not ordered_thread_files:
+        raise ValueError("Twitter target requires at least one thread file")
+
+    extra = {}
+    if request.delivery_observer is not None:
+        extra["delivery_observer"] = request.delivery_observer
+    app = TwitterThreadVideo(
+        title=request.title,
+        file_paths=[str(path) for path in ordered_thread_files],
+        tags=request.tags,
+        account_file=str(request.account_file),
+        publish_date=request.schedule_at,
+        **extra,
+    )
+    await app.main()
+
+
+async def _browser_patreon(request: adapters.UploadRequest) -> None:
+    from uploader.patreon_uploader.main import PatreonPost
+
+    import os
+    import tempfile
+
+    body_text = request.payload.get("body", "") or request.title
+    with tempfile.NamedTemporaryFile(
+        mode="w", suffix=".txt", delete=False, encoding="utf-8"
+    ) as tmp:
+        tmp.write(body_text)
+        body_file = tmp.name
+
+    try:
+        app = PatreonPost(
+            title=request.title,
+            body_file=body_file,
+            tags=request.tags,
+            publish_date=request.schedule_at,
+            account_file=str(request.account_file),
+        )
+        await app.main()
+    finally:
+        os.unlink(body_file)
+
+
+BROWSER_UPLOADERS: dict[str, adapters.BrowserUploader] = {
+    "xiaohongshu": _browser_xiaohongshu,
+    "tencent": _browser_tencent,
+    "douyin": _browser_douyin,
+    "kuaishou": _browser_kuaishou,
+    "twitter": _browser_twitter,
+    "patreon": _browser_patreon,
+}
+
+
 async def _run_platform_upload(
     platform: str,
     payload: dict,
@@ -2597,109 +2721,35 @@ async def _run_platform_upload(
     thread_file_paths: list[Path] | None = None,
     delivery_observer=None,
 ) -> None:
-    """Per-platform dispatch.
+    """Per-platform browser dispatch.
 
-    Split out from ``default_executor`` so the cookie-decryption wrapper
-    lives in one place and the platform router stays purely about argument
-    shaping.
+    Split out from ``default_executor`` so the cookie-decryption wrapper lives
+    in one place and the platform router stays purely about argument shaping.
+    The platform -> uploader decision is a registry lookup, and an unknown
+    platform raises the same ValueError it always has.
     """
 
-    schedule_at = _publish_date_for_target(target)
+    uploader = adapters.browser_uploader(platform_adapters(), platform)
+    if uploader is None:
+        raise ValueError(f"Unsupported publish platform: {platform!r}")
 
-    title = payload.get("title", "")
-    tags = payload.get("tags", []) or []
-    category = payload.get("category")
-    is_draft = payload.get("isDraft", False)
-    thumbnail_path = payload.get("thumbnail", "") or ""
-    product_link = payload.get("productLink", "") or ""
-    product_title = payload.get("productTitle", "") or ""
-
-    if platform == "xiaohongshu":
-        from uploader.xiaohongshu_uploader.main import XiaoHongShuVideo
-
-        app = XiaoHongShuVideo(
-            title=title,
-            file_path=str(file_path),
-            tags=tags,
-            publish_date=schedule_at,
-            account_file=str(account_file),
+    await uploader(
+        adapters.UploadRequest(
+            payload=payload,
+            title=payload.get("title", ""),
+            tags=payload.get("tags", []) or [],
+            category=payload.get("category"),
+            is_draft=payload.get("isDraft", False),
+            thumbnail_path=payload.get("thumbnail", "") or "",
+            product_link=payload.get("productLink", "") or "",
+            product_title=payload.get("productTitle", "") or "",
+            schedule_at=_publish_date_for_target(target),
+            account_file=account_file,
+            file_path=file_path,
+            thread_file_paths=list(thread_file_paths or []),
+            delivery_observer=delivery_observer,
         )
-        await app.main()
-        return
-
-    if platform == "tencent":
-        from uploader.tencent_uploader.main import TencentVideo
-
-        app = TencentVideo(title, str(file_path), tags, schedule_at,
-                           str(account_file), category, is_draft)
-        await app.main()
-        return
-
-    if platform == "douyin":
-        from uploader.douyin_uploader.main import DouYinVideo
-
-        app = DouYinVideo(
-            title=title,
-            file_path=str(file_path),
-            tags=tags,
-            publish_date=schedule_at,
-            account_file=str(account_file),
-            thumbnail_landscape_path=thumbnail_path or None,
-            productLink=product_link,
-            productTitle=product_title,
-        )
-        await app.douyin_upload_video()
-        return
-
-    if platform == "kuaishou":
-        from uploader.ks_uploader.main import KSVideo
-
-        app = KSVideo(title=title, file_path=str(file_path), tags=tags,
-                      publish_date=schedule_at, account_file=str(account_file))
-        await app.main()
-        return
-
-    if platform == "twitter":
-        from uploader.twitter_uploader.main import TwitterThreadVideo
-
-        ordered_thread_files = thread_file_paths or ([file_path] if file_path else [])
-        if not ordered_thread_files:
-            raise ValueError("Twitter target requires at least one thread file")
-
-        app = TwitterThreadVideo(
-            title=title,
-            file_paths=[str(path) for path in ordered_thread_files],
-            tags=tags,
-            account_file=str(account_file),
-            publish_date=schedule_at,
-            **({"delivery_observer": delivery_observer} if delivery_observer is not None else {}),
-        )
-        await app.main()
-        return
-
-    if platform == "patreon":
-        from uploader.patreon_uploader.main import PatreonPost
-
-        import tempfile, os
-        body_text = payload.get("body", "") or title
-        with tempfile.NamedTemporaryFile(mode="w", suffix=".txt", delete=False, encoding="utf-8") as tmp:
-            tmp.write(body_text)
-            body_file = tmp.name
-
-        try:
-            app = PatreonPost(
-                title=title,
-                body_file=body_file,
-                tags=tags,
-                publish_date=schedule_at,
-                account_file=str(account_file),
-            )
-            await app.main()
-        finally:
-            os.unlink(body_file)
-        return
-
-    raise ValueError(f"Unsupported publish platform: {platform!r}")
+    )
 
 
 def _persist_rotated_config(account, updated_config, *, payload: dict | None = None) -> None:
@@ -3164,6 +3214,26 @@ PREPARED_PUBLISHER_REGISTRY: dict[str, Callable[..., Awaitable[None]]] = {
 }
 
 
+# One record per platform, derived from the two tables above. ``transports``
+# answers "how can this platform publish?"; every dispatch decision below
+# consults it rather than testing membership in one table or the other, which
+# is how the prepared and browser answers used to drift apart.
+#
+# Derived per call rather than cached at import: tests and recovery tooling
+# monkeypatch these tables to substitute a publisher, and a snapshot built at
+# import silently ignored those patches -- the same order-dependent failure the
+# legacy bridge hit when it memoised a resolved attribute.
+def platform_adapters() -> dict[str, adapters.PlatformAdapter]:
+    return adapters.build_registry(
+        prepared=PREPARED_PUBLISHER_REGISTRY,
+        browser=BROWSER_UPLOADERS,
+    )
+
+
+def _supports_prepared(platform: str) -> bool:
+    return adapters.supports_prepared(platform_adapters(), platform)
+
+
 def _is_text_only_page(payload: dict, platform: str, target) -> bool:
     """A page-only job (a Notion row) publishes text, not media.
 
@@ -3173,7 +3243,7 @@ def _is_text_only_page(payload: dict, platform: str, target) -> bool:
     failed with "Dispatch requires validated local media" even though the blog
     publisher only ever needed the message.
     """
-    if payload.get("artifacts") or platform not in PREPARED_PUBLISHER_REGISTRY:
+    if payload.get("artifacts") or not _supports_prepared(platform):
         return False
     if str(payload.get("source") or "").strip().lower() == "notion":
         return True
@@ -3188,7 +3258,7 @@ async def _run_prepared_campaign_upload(
     account,
     account_file: Path | None,
 ) -> None:
-    publisher = PREPARED_PUBLISHER_REGISTRY.get(platform)
+    publisher = adapters.prepared_publisher(platform_adapters(), platform)
     if publisher is None:
         raise ValueError(f"Unsupported prepared publish platform: {platform!r}")
     # If the campaign post pinned itself to a subset of media files (used
@@ -3543,7 +3613,7 @@ async def default_executor(platform: str, payload: dict, target: jobs.Target) ->
     canonical_account_file = _resolve_account_path(target.account_ref, db_path=db_path)
     if (payload.get("campaignId") and payload.get("campaignPostId")) or _is_text_only_page(
             payload, platform, target) or (
-            structured_account is not None and platform in PREPARED_PUBLISHER_REGISTRY
+            structured_account is not None and _supports_prepared(platform)
             and (payload.get("preparedPart") or payload.get("preparedPost")
                  or any(isinstance(a, dict) and str(a.get("artifact_kind") or "").startswith("prepared_")
                         for a in payload.get("artifacts") or []))):
