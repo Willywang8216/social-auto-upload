@@ -107,6 +107,12 @@ def init_extensions(app: Flask, *, environ: Mapping[str, str] | None = None) -> 
     if "sau_media" not in app.blueprints:
         app.register_blueprint(media_bp)
 
+    # Profile CRUD and the accounts nested under a profile.
+    from .blueprints.profiles import profiles_bp
+
+    if "sau_profiles" not in app.blueprints:
+        app.register_blueprint(profiles_bp)
+
     # Google login blueprint — a no-op unless SAU_GOOGLE_LOGIN_ENABLED is set.
     from .auth import register_auth  # local import: pulls in SQLAlchemy/auth stack
 
