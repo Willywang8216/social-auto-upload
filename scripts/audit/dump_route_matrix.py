@@ -153,6 +153,9 @@ ROUTE_DECORATOR_SOURCES = (
     REPO_ROOT / "sau_backend.py",
     REPO_ROOT / "sau_app" / "health.py",
     REPO_ROOT / "sau_app" / "repurpose" / "routes.py",
+    # Every module under blueprints/, globbed so a route leaving the monolith
+    # is accounted for automatically instead of silently unbalancing the count.
+    *sorted((REPO_ROOT / "sau_app" / "blueprints").glob("*.py")),
 )
 
 
