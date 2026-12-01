@@ -176,12 +176,14 @@ def derive_campaign_status(conn: sqlite3.Connection, campaign_id: int) -> str:
 def plan_campaign_repairs(conn: sqlite3.Connection) -> list[dict]:
     changes: list[dict] = []
     for row in conn.execute(_CAMPAIGN_SQL):
-        # sync_campaign_delivery returns early when a campaign has no posts, so
-        # mirroring it here must too -- otherwise the plan never converges.
-        if not conn.execute(
-            "SELECT 1 FROM campaign_posts WHERE campaign_id=? LIMIT 1",
+        # sync_campaign_delivery returns early when a campaign has no posts, and
+        # when none of its posts was ever submitted. Mirror both, or the plan
+        # keeps proposing a change the projection refuses to make.
+        posts = conn.execute(
+            "SELECT status, last_published_job_id FROM campaign_posts WHERE campaign_id=?",
             (row["campaign_id"],),
-        ).fetchone():
+        ).fetchall()
+        if not posts or not any(post[1] is not None for post in posts):
             continue
         derived = derive_campaign_status(conn, row["campaign_id"])
         if derived == row["campaign_status"]:

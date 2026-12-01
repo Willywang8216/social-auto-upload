@@ -196,3 +196,13 @@ def test_job_with_a_live_target_is_not_settled(db):
     _job(db, 21, "pending")
     _target(db, 21, 21, "pending")
     assert queue_doctor.plan_job_repairs(db) == []
+
+
+def test_campaign_with_never_submitted_post_is_left_alone(db):
+    # sync_campaign_delivery ignores a campaign whose posts were never
+    # submitted; proposing a change for it can never apply.
+    _campaign(db, 30, "cancelled")
+    db.execute(
+        "INSERT INTO campaign_posts (id, campaign_id, platform, status)"
+        " VALUES (?,?,?,?)", (30, 30, "twitter", "ready"))
+    assert queue_doctor.plan_campaign_repairs(db) == []
