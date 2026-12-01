@@ -21,8 +21,8 @@ SOURCE = Path(__file__).resolve().parent.parent / "sau_backend.py"
 
 #: Measured 2026-12-01, lowered when the legal routes moved to a blueprint.
 #: Only ever lower.
-ROUTE_BUDGET = 143
-LINE_BUDGET = 9755
+ROUTE_BUDGET = 125
+LINE_BUDGET = 9011
 
 
 def _route_names(tree: ast.Module) -> list[str]:
@@ -49,7 +49,7 @@ def test_no_new_routes_in_the_monolith():
 
 
 def test_the_monolith_does_not_grow():
-    lines = len(SOURCE.read_text(encoding="utf-8").splitlines())
+    lines = len(SOURCE.read_text(encoding="utf-8").split("\n"))
     assert lines <= LINE_BUDGET, (
         f"sau_backend.py is {lines} lines, budget is {LINE_BUDGET}.\n"
         "Extract a module instead of adding to it. If you extracted, lower "
