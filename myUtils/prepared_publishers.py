@@ -271,37 +271,6 @@ def _first_comment_text(payload: dict) -> str:
     return str(value).strip()
 
 
-def _try_post_first_comment(
-    *,
-    platform: str,
-    post_id: str | None,
-    text: str,
-    poster,
-    logger=None,
-) -> None:
-    """Best-effort: post a follow-up comment via ``poster(post_id, text)``.
-
-    A failure is logged but does not propagate, so a flaky comments API
-    cannot fail the main publish. ``poster`` must accept ``(post_id, text)``
-    and may return any value.
-    """
-    if not (post_id and text):
-        return
-    try:
-        poster(post_id, text)
-    except Exception as exc:  # noqa: BLE001
-        if logger is not None:
-            try:
-                logger("first_comment_failed", platform=platform, post_id=post_id, error=str(exc))
-            except Exception:  # noqa: BLE001
-                pass
-        else:
-            import logging as _logging
-            _logging.getLogger(__name__).warning(
-                "first-comment post failed on %s for post %s: %s",
-                platform, post_id, exc,
-            )
-
 
 def _get_session(session=None):
     if session is not None:
