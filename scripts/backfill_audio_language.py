@@ -398,7 +398,8 @@ def main() -> int:
         print(f"\nrouting violations after the probe: {len(violations)}")
         for violation in violations:
             conn.execute(
-                "UPDATE publish_job_targets SET status='cancelled', last_error=? WHERE id=?",
+                "UPDATE publish_job_targets SET status='cancelled', last_error=? "
+                "WHERE id=? AND status IN ('pending','retrying')",
                 ("cancelled: language routing violation — the spoken language of the media "
                  "does not match the account's audience_language", violation["target_id"]),
             )

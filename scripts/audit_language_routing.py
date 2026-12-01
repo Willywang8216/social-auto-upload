@@ -53,7 +53,8 @@ def main() -> int:
     to_cancel = [v for v in violations if not args.videos_only or v["media_kind"] == "video"]
     for v in to_cancel:
         conn.execute(
-            "UPDATE publish_job_targets SET status='cancelled', last_error=? WHERE id=?",
+            "UPDATE publish_job_targets SET status='cancelled', last_error=? "
+            "WHERE id=? AND status IN ('pending','retrying')",
             (
                 "cancelled: language routing violation — the content language does "
                 "not match the account's audience_language",

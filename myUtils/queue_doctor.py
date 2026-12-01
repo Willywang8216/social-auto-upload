@@ -50,7 +50,10 @@ LIVE_TARGET_STATUSES = ("pending", "retrying", "running", "awaiting_delivery")
 # Only these post statuses are safe to rewrite: they claim the work is still in
 # flight. Anything terminal already carries a decision, and "published" is
 # proof of delivery that a reconciler must never revoke.
-REWRITABLE_POST_STATUSES = {"queued", "pending", "running", "retrying", "awaiting_delivery"}
+#: ``ready`` is included because a post that already points at a job is no
+#: longer merely ready -- the join in ``_POST_SQL`` only returns posts with a
+#: job, so an unsubmitted "ready" row is never touched by this.
+REWRITABLE_POST_STATUSES = {"ready", "queued", "pending", "running", "retrying", "awaiting_delivery"}
 
 
 def _connect(db_path: Path, *, read_only: bool) -> sqlite3.Connection:
@@ -360,7 +363,7 @@ def apply_repairs(conn: sqlite3.Connection, *, journal_dir: Path, dry_run: bool)
                 continue
             cur = conn.execute(
                 "UPDATE campaign_posts SET status=?, updated_at=CURRENT_TIMESTAMP "
-                "WHERE id=? AND status IN ('queued','pending','running','retrying','awaiting_delivery')",
+                "WHERE id=? AND status IN ('ready','queued','pending','running','retrying','awaiting_delivery')",
                 (change["to"], change["post_id"]),
             )
             applied["posts"] += cur.rowcount

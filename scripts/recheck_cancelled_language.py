@@ -162,7 +162,8 @@ def main() -> int:
             if args.apply:
                 conn.executemany(
                     "UPDATE publish_job_targets SET status='pending', attempts=0, "
-                    "last_error=NULL, finished_at=NULL, started_at=NULL WHERE id=?",
+                    "last_error=NULL, finished_at=NULL, started_at=NULL "
+                    "WHERE id=? AND status='cancelled'",
                     [(tid,) for tid in back],
                 )
                 conn.commit()

@@ -206,3 +206,16 @@ def test_campaign_with_never_submitted_post_is_left_alone(db):
         "INSERT INTO campaign_posts (id, campaign_id, platform, status)"
         " VALUES (?,?,?,?)", (30, 30, "twitter", "ready"))
     assert queue_doctor.plan_campaign_repairs(db) == []
+
+
+def test_ready_post_linked_to_a_job_is_settled(db, tmp_path):
+    # A post that already points at a job is no longer merely "ready"; the
+    # audit reports it and the reconciler should settle it from the job.
+    _job(db, 40, "succeeded")
+    _target(db, 40, 40, "succeeded")
+    _campaign(db, 40, "publishing")
+    _post(db, 40, 40, "ready", 40)
+
+    result = queue_doctor.apply_repairs(db, journal_dir=tmp_path / "j", dry_run=False)
+    assert result["applied"]["posts"] == 1
+    assert db.execute("SELECT status FROM campaign_posts WHERE id=40").fetchone()[0] == "published"
