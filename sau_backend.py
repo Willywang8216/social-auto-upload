@@ -1969,21 +1969,9 @@ def _current_db_path() -> Path:
 
 
 def _workspace_scope() -> str | None:
-    """Workspace id to scope tenant queries by, or ``None`` for no scoping.
-
-    Returns ``None`` in the default ``single``/``shadow`` tenancy modes and for
-    legacy-token callers (single-tenant/admin path). In ``enforced`` mode a
-    Google-session caller is scoped to their active workspace, so cross-workspace
-    resources resolve as 404. Wired route-by-route (Phase 6); unscoped by default
-    so existing behavior is unchanged.
-    """
-    config = current_app.config.get("SAU_APP_CONFIG")
-    if config is None or getattr(config, "tenancy_mode", "single") != "enforced":
-        return None
-    ctx = getattr(g, "auth_ctx", None)
-    if ctx is None or getattr(ctx, "auth_method", None) != "google_session":
-        return None
-    return getattr(ctx, "workspace_id", None)
+    """Delegate to ``sau_app.request_context``; see that module for the rules."""
+    from sau_app import request_context
+    return request_context.workspace_scope()
 
 
 def _profile_payload(profile: profile_registry.Profile) -> dict:
@@ -2041,10 +2029,8 @@ _select_videos_for_platform = publish_services._select_videos_for_platform
 
 
 def _read_json_body() -> dict:
-    data = request.get_json(silent=True)
-    if not isinstance(data, dict):
-        raise ValueError("Expected a JSON object")
-    return data
+    from sau_app import request_context
+    return request_context.read_json_body()
 
 
 def _account_profile_settings(profile_id: int | None, *, db_path: Path) -> dict:

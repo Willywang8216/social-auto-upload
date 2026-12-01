@@ -1,11 +1,13 @@
 # S6 — splitting the monolith (measured plan)
 
-Status: **step 1-2 done** -- `sau_app/public_assets.py` and `blueprints/legal.py` extracted; the monolith is 149 routes / 9,851 lines. This file records what is
+Status: **steps 1-3 done** -- `sau_app/public_assets.py`, `blueprints/legal.py`,
+`blueprints/static_assets.py` and `sau_app/request_context.py` extracted; the
+monolith is 143 routes / 9,768 lines. This file records what is
 actually in `sau_backend.py` and the order in which it can leave safely.
 
 ## What is there
 
-9,851 lines, **149 routed functions**, **1 blueprint** (`sau_legal`), app created at line 144.
+9,768 lines, **143 routed functions**, **2 blueprints** (`sau_legal`, `sau_static`), app created at line 144.
 
 Per-prefix counts below count *decorator lines*, so a route with alias
 URLs (e.g. `/privacy` and `/privacy-policy.html`) is counted more than once.
@@ -74,6 +76,33 @@ Each step is one commit, gated and deployed on its own, and must lower
 
 ## Enforcement
 
-`tests/test_monolith_budget.py` fails if the route count exceeds 149 or the file
-exceeds 9,851 lines. New endpoints belong in a blueprint; raising a budget is a
+`tests/test_monolith_budget.py` fails if the route count exceeds 143 or the file
+exceeds 9,768 lines. New endpoints belong in a blueprint; raising a budget is a
 deliberate decision, not an accident.
+
+## Measured dependency barriers (2026-12-01)
+
+The next slice in the plan was `accounts`. It is not ready, and the reason is
+worth recording so nobody re-derives it:
+
+| Route group | Routes | Lines | Blocked on |
+|---|---:|---:|---|
+| `accounts/*`, `api/accounts*` | 18 | ~700 | `_current_db_path` (113 uses), `_workspace_scope` (87), `_account_payload` -> `publish_readiness`, and 7 account-specific helpers |
+
+`_current_db_path` looks like a one-liner but resolves through a cluster that
+must move as one unit:
+
+```
+_current_db_path -> _ensure_legacy_db_ready -> _get_legacy_db_path
+                                            -> _legacy_db_missing_required_tables
+                                               (uses _db_connection,
+                                                LEGACY_DB_REQUIRED_TABLES)
+```
+
+`_workspace_scope` and `_read_json_body` were the only genuinely self-contained
+helpers; both now live in `sau_app/request_context.py`, so a blueprint can read
+the request context without importing the monolith.
+
+**Next enabling step:** extract that database-lifecycle cluster into
+`sau_app/db_context.py`. Do that before attempting any route group that touches
+accounts, jobs or campaigns -- which is most of them.
