@@ -1,0 +1,458 @@
+"""Operator reconciler for the publication queue.
+
+The queue is authoritative; campaigns and their posts are *projections* of it.
+``myUtils.campaign_delivery`` only refreshes those projections when a job
+happens to transition through the worker, so any job that was cancelled,
+replaced or repaired out-of-band leaves its campaign frozen at ``publishing``
+and its posts frozen at ``queued`` -- forever. Likewise a target whose recorded
+prerequisites are exhausted stays ``pending`` and is rescanned on every tick
+without ever resolving.
+
+This module replays those projections from the authoritative target rows and
+demotes exhausted targets. It is read-only unless ``--apply`` is given.
+
+Guarantees:
+
+* ``published`` posts are never rewritten; ``succeeded`` targets are never
+  touched; no destination, account or schedule is invented.
+* Every change is journaled as JSONL before it is committed.
+* A second ``--apply`` is a no-op.
+
+Usage::
+
+    python -m myUtils.queue_doctor                 # report only
+    python -m myUtils.queue_doctor --json          # machine readable
+    python -m myUtils.queue_doctor --apply         # journaled repair
+    python -m myUtils.queue_doctor --apply --dry-run   # show what would change
+"""
+from __future__ import annotations
+
+import argparse
+import json
+import sqlite3
+import sys
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+from myUtils import campaign_delivery
+
+DB_PATH = Path(__file__).resolve().parent.parent / "db" / "database.db"
+JOURNAL_DIR = Path(__file__).resolve().parent.parent / "logs" / "queue-doctor"
+
+# A job status the worker itself treats as final.
+TERMINAL_JOB_STATUSES = {"succeeded", "failed", "cancelled", "blocked", "needs_review"}
+LIVE_TARGET_STATUSES = ("pending", "retrying", "running", "awaiting_delivery")
+
+# Only these post statuses are safe to rewrite: they claim the work is still in
+# flight. Anything terminal already carries a decision, and "published" is
+# proof of delivery that a reconciler must never revoke.
+REWRITABLE_POST_STATUSES = {"queued", "pending", "running", "retrying", "awaiting_delivery"}
+
+
+def _connect(db_path: Path, *, read_only: bool) -> sqlite3.Connection:
+    if read_only:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=30)
+    else:
+        conn = sqlite3.connect(str(db_path), timeout=60, isolation_level=None)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA busy_timeout=60000")
+    conn.execute("PRAGMA foreign_keys=ON")
+    return conn
+
+
+def _now() -> str:
+    return datetime.now(tz=timezone.utc).replace(tzinfo=None).isoformat(timespec="seconds")
+
+
+# ---------------------------------------------------------------- post replay
+
+_POST_SQL = """
+SELECT cp.id            AS post_id,
+       cp.campaign_id   AS campaign_id,
+       cp.status        AS post_status,
+       cp.last_published_job_id AS job_id,
+       j.status         AS job_status,
+       (SELECT COUNT(*) FROM publish_job_targets t WHERE t.job_id = j.id) AS n_targets,
+       (SELECT COUNT(*) FROM publish_job_targets t
+          WHERE t.job_id = j.id AND t.status = 'succeeded')               AS n_ok,
+       (SELECT COUNT(*) FROM publish_job_targets t
+          WHERE t.job_id = j.id AND t.status IN ('pending','retrying','running','awaiting_delivery')) AS n_live,
+       (SELECT COUNT(*) FROM publish_job_targets t
+          WHERE t.job_id = j.id AND t.status = 'failed')                  AS n_failed,
+       (SELECT COUNT(*) FROM publish_job_targets t
+          WHERE t.job_id = j.id AND t.status = 'cancelled')               AS n_cancelled,
+       (SELECT COUNT(*) FROM publish_job_targets t
+          WHERE t.job_id = j.id AND t.status IN ('blocked','needs_review')) AS n_blocked
+  FROM campaign_posts cp
+  JOIN publish_jobs j ON j.id = cp.last_published_job_id
+ WHERE cp.last_published_job_id IS NOT NULL
+"""
+
+
+def derive_post_status(row: sqlite3.Row) -> tuple[str, str]:
+    """Return (status, reason) derived from the authoritative target rows."""
+    total = row["n_targets"]
+    if not total:
+        # No targets: fall back to the job's own verdict.
+        mapping = {"succeeded": "published", "cancelled": "cancelled", "failed": "failed",
+                   "blocked": "blocked", "needs_review": "needs_review"}
+        status = mapping.get(row["job_status"], "queued")
+        return status, f"job:{row['job_status']} (no targets)"
+    if row["n_live"]:
+        return "queued", f"{row['n_live']} live target(s)"
+    if row["n_ok"] == total:
+        return "published", "all targets succeeded"
+    if row["n_cancelled"] == total:
+        return "cancelled", "all targets cancelled"
+    if row["n_failed"] == total:
+        return "failed", "all targets failed"
+    if row["n_blocked"] == total:
+        return "blocked", "all targets blocked"
+    if row["n_ok"]:
+        return "needs_review", f"{row['n_ok']}/{total} delivered, rest terminal"
+    return "needs_review", "mixed terminal outcomes"
+
+
+def plan_post_repairs(conn: sqlite3.Connection) -> list[dict]:
+    changes: list[dict] = []
+    for row in conn.execute(_POST_SQL):
+        if row["post_status"] not in REWRITABLE_POST_STATUSES:
+            continue
+        if row["job_status"] not in TERMINAL_JOB_STATUSES and not row["n_targets"]:
+            continue
+        status, reason = derive_post_status(row)
+        if status == row["post_status"]:
+            continue
+        changes.append({
+            "kind": "post",
+            "post_id": row["post_id"],
+            "campaign_id": row["campaign_id"],
+            "from": row["post_status"],
+            "to": status,
+            "reason": reason,
+            "job_id": row["job_id"],
+        })
+    return changes
+
+
+# ------------------------------------------------------------ campaign replay
+
+_CAMPAIGN_SQL = """
+SELECT c.id AS campaign_id, c.status AS campaign_status
+  FROM campaigns c
+ WHERE c.status IN ('publishing','needs_review','failed','cancelled','published')
+"""
+
+
+def derive_campaign_status(conn: sqlite3.Connection, campaign_id: int) -> str:
+    """Mirror ``campaign_delivery.sync_campaign_delivery`` without writing."""
+    posts = conn.execute(
+        "SELECT status FROM campaign_posts WHERE campaign_id=?", (campaign_id,)
+    ).fetchall()
+    states = {p[0] for p in posts}
+    if not states:
+        return "draft"
+    if states == {"published"}:
+        return "published"
+    if states & {"queued", "pending", "running", "retrying", "awaiting_delivery"}:
+        return "publishing"
+    if states == {"cancelled"}:
+        return "cancelled"
+    if states == {"failed"}:
+        return "failed"
+    if states & {"blocked", "needs_review"}:
+        return "needs_review"
+    return "needs_review"
+
+
+def plan_campaign_repairs(conn: sqlite3.Connection) -> list[dict]:
+    changes: list[dict] = []
+    for row in conn.execute(_CAMPAIGN_SQL):
+        # sync_campaign_delivery returns early when a campaign has no posts, so
+        # mirroring it here must too -- otherwise the plan never converges.
+        if not conn.execute(
+            "SELECT 1 FROM campaign_posts WHERE campaign_id=? LIMIT 1",
+            (row["campaign_id"],),
+        ).fetchone():
+            continue
+        derived = derive_campaign_status(conn, row["campaign_id"])
+        if derived == row["campaign_status"]:
+            continue
+        changes.append({
+            "kind": "campaign",
+            "campaign_id": row["campaign_id"],
+            "from": row["campaign_status"],
+            "to": derived,
+        })
+    return changes
+
+
+# ------------------------------------------------------- exhausted  targets
+
+_TARGET_SQL = """
+SELECT id, job_id, account_ref, status, attempts, schedule_at, last_error,
+       error_category, checkpoint_json
+  FROM publish_job_targets
+ WHERE status IN ('pending','retrying')
+"""
+
+
+def _exhausted(checkpoint_json: str | None) -> bool:
+    if not checkpoint_json:
+        return False
+    try:
+        data = json.loads(checkpoint_json)
+    except (TypeError, ValueError):
+        return False
+    prerequisites = data.get("prerequisites")
+    return isinstance(prerequisites, dict) and prerequisites.get("exhausted") is True
+
+
+def plan_target_repairs(conn: sqlite3.Connection) -> list[dict]:
+    changes: list[dict] = []
+    for row in conn.execute(_TARGET_SQL):
+        if not _exhausted(row["checkpoint_json"]):
+            continue
+        changes.append({
+            "kind": "target",
+            "target_id": row["id"],
+            "job_id": row["job_id"],
+            "account_ref": row["account_ref"],
+            "from": row["status"],
+            "to": "needs_review",
+            "attempts": row["attempts"],
+            "schedule_at": row["schedule_at"],
+            "category": row["error_category"] or "prerequisite_exhausted",
+        })
+    return changes
+
+
+# -------------------------------------------------------- unclaimable  report
+
+def explain_unclaimable(conn: sqlite3.Connection, now: str) -> list[dict]:
+    """Why a due target cannot or should not be claimed right now."""
+    rows = conn.execute(
+        """
+        SELECT t.id, t.status, t.schedule_at, t.account_ref, t.next_attempt_at,
+               t.checkpoint_json, j.status AS job_status,
+               (SELECT c.status FROM campaign_posts cp JOIN campaigns c ON c.id = cp.campaign_id
+                 WHERE ('campaign_post:' || cp.id) = t.file_ref) AS campaign_status,
+               (SELECT COUNT(*) FROM accounts a
+                 WHERE ('account:' || a.id) = t.account_ref AND a.enabled = 1) AS account_ok
+          FROM publish_job_targets t
+          LEFT JOIN publish_jobs j ON j.id = t.job_id
+         WHERE t.status IN ('pending','retrying')
+           AND t.schedule_at IS NOT NULL AND t.schedule_at <> ''
+           AND julianday(t.schedule_at) <= julianday(?)
+        """,
+        (now,),
+    ).fetchall()
+    out: list[dict] = []
+    for row in rows:
+        reasons = []
+        if row["job_status"] not in ("pending", "running", "awaiting_delivery"):
+            reasons.append(f"job is {row['job_status']}")
+        if row["next_attempt_at"] and row["next_attempt_at"] > now:
+            reasons.append(f"backoff until {row['next_attempt_at']}")
+        if row["campaign_status"] in ("preparing", "needs_review", "draft"):
+            reasons.append(f"campaign is {row['campaign_status']}")
+        if not row["account_ok"]:
+            reasons.append("account missing or disabled")
+        if _exhausted(row["checkpoint_json"]):
+            reasons.append("prerequisites exhausted")
+        out.append({
+            "target_id": row["id"],
+            "schedule_at": row["schedule_at"],
+            "status": row["status"],
+            "reasons": reasons or ["claimable"],
+        })
+    return out
+
+
+# ------------------------------------------------------------------- writing
+
+def _journal_handle(journal_dir: Path):
+    journal_dir.mkdir(parents=True, exist_ok=True)
+    stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime())
+    path = journal_dir / f"queue-doctor-{stamp}.jsonl"
+    return path, path.open("a", encoding="utf-8")
+
+
+def apply_repairs(conn: sqlite3.Connection, *, journal_dir: Path, dry_run: bool) -> dict:
+    target_changes = plan_target_repairs(conn)
+    post_changes = plan_post_repairs(conn)
+    campaign_changes = plan_campaign_repairs(conn)
+
+    path, handle = _journal_handle(journal_dir)
+    applied = {"targets": 0, "posts": 0, "campaigns": 0}
+    acknowledged = False
+    try:
+        if not dry_run:
+            conn.execute("BEGIN IMMEDIATE")
+        for change in target_changes:
+            handle.write(json.dumps({"at": _now(), "action": "target", **change}) + "\n")
+            if dry_run:
+                continue
+            cur = conn.execute(
+                "UPDATE publish_job_targets SET status='needs_review', "
+                "error_category='prerequisite_exhausted', "
+                "last_error=COALESCE(last_error, 'prerequisites exhausted; operator review required'), "
+                "next_attempt_at=NULL "
+                "WHERE id=? AND status IN ('pending','retrying')",
+                (change["target_id"],),
+            )
+            applied["targets"] += cur.rowcount
+        for change in post_changes:
+            handle.write(json.dumps({"at": _now(), "action": "post", **change}) + "\n")
+            if dry_run:
+                continue
+            cur = conn.execute(
+                "UPDATE campaign_posts SET status=?, updated_at=CURRENT_TIMESTAMP "
+                "WHERE id=? AND status IN ('queued','pending','running','retrying','awaiting_delivery')",
+                (change["to"], change["post_id"]),
+            )
+            applied["posts"] += cur.rowcount
+            acknowledged = acknowledged or cur.rowcount > 0
+        if not dry_run:
+            # A post replay moves its campaign too, so sync the union of both
+            # sets -- the campaign plan was computed before the posts moved.
+            touched = {c["campaign_id"] for c in campaign_changes}
+            touched |= {c["campaign_id"] for c in post_changes}
+            before: dict[int, str] = {}
+            if touched:
+                placeholders = ",".join("?" * len(touched))
+                before = {
+                    row[0]: row[1]
+                    for row in conn.execute(
+                        f"SELECT id, status FROM campaigns WHERE id IN ({placeholders})",
+                        tuple(touched),
+                    )
+                }
+            for change in campaign_changes:
+                handle.write(json.dumps({"at": _now(), "action": "campaign", **change}) + "\n")
+            for campaign_id in sorted(touched):
+                campaign_delivery.sync_campaign_delivery(conn, campaign_id)
+            applied["campaigns"] = sum(
+                1 for campaign_id in touched
+                if conn.execute(
+                    "SELECT status FROM campaigns WHERE id=?", (campaign_id,)
+                ).fetchone()[0] != before.get(campaign_id)
+            )
+        if not dry_run:
+            conn.execute("COMMIT")
+        else:
+            for change in campaign_changes:
+                handle.write(json.dumps({"at": _now(), "action": "campaign", "dry_run": True, **change}) + "\n")
+    except Exception:
+        if not dry_run:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+        raise
+    finally:
+        handle.close()
+    return {
+        "planned": {
+            "targets": len(target_changes),
+            "posts": len(post_changes),
+            "campaigns": len(campaign_changes),
+        },
+        "applied": applied,
+        "dry_run": dry_run,
+        "journal": str(path),
+    }
+
+
+# --------------------------------------------------------------------- report
+
+def report(conn: sqlite3.Connection, now: str) -> dict:
+    def scalar(sql: str, params=()):
+        row = conn.execute(sql, params).fetchone()
+        return row[0] if row else 0
+
+    counts = {
+        status: scalar("SELECT COUNT(*) FROM publish_job_targets WHERE status=?", (status,))
+        for status in ("pending", "retrying", "running", "awaiting_delivery", "failed",
+                       "blocked", "needs_review")
+    }
+    campaigns = {
+        row[0]: row[1]
+        for row in conn.execute("SELECT status, COUNT(*) FROM campaigns GROUP BY status")
+    }
+    posts = {
+        row[0]: row[1]
+        for row in conn.execute("SELECT status, COUNT(*) FROM campaign_posts GROUP BY status")
+    }
+    return {
+        "generated_at": now,
+        "targets_by_status": counts,
+        "campaigns_by_status": campaigns,
+        "posts_by_status": posts,
+        "planned_repairs": {
+            "targets": len(plan_target_repairs(conn)),
+            "posts": len(plan_post_repairs(conn)),
+            "campaigns": len(plan_campaign_repairs(conn)),
+        },
+        "unclaimable_due": explain_unclaimable(conn, now),
+    }
+
+
+def _print_human(payload: dict) -> None:
+    print(f"queue doctor {payload['generated_at']}Z")
+    for label, table in (("targets", payload["targets_by_status"]),
+                         ("campaigns", payload["campaigns_by_status"]),
+                         ("posts", payload["posts_by_status"])):
+        rendered = ", ".join(f"{k}={v}" for k, v in sorted(table.items()))
+        print(f"  {label:<9} {rendered or '-'}")
+    planned = payload["planned_repairs"]
+    print(f"  planned   targets={planned['targets']} posts={planned['posts']} "
+          f"campaigns={planned['campaigns']}")
+    due = payload["unclaimable_due"]
+    print(f"  due now   {len(due)}")
+    for item in due[:15]:
+        print(f"    #{item['target_id']} {item['schedule_at']} -> {', '.join(item['reasons'])}")
+    if len(due) > 15:
+        print(f"    ... and {len(due) - 15} more")
+
+
+def main(argv: list[str] | None = None) -> int:
+    parser = argparse.ArgumentParser(description="Reconcile publication projections")
+    parser.add_argument("--db", type=Path, default=DB_PATH)
+    parser.add_argument("--apply", action="store_true", help="write the repairs")
+    parser.add_argument("--dry-run", action="store_true", help="with --apply, show the plan only")
+    parser.add_argument("--json", action="store_true", help="print JSON")
+    parser.add_argument("--journal-dir", type=Path, default=JOURNAL_DIR)
+    args = parser.parse_args(argv)
+
+    if not args.db.exists():
+        print(f"database not found: {args.db}", file=sys.stderr)
+        return 2
+
+    now = _now()
+    read_only = not args.apply
+    conn = _connect(args.db, read_only=read_only)
+    try:
+        payload = report(conn, now)
+        if args.json:
+            print(json.dumps(payload, indent=2, ensure_ascii=False))
+        else:
+            _print_human(payload)
+        if args.apply:
+            result = apply_repairs(conn, journal_dir=args.journal_dir, dry_run=args.dry_run)
+            if args.json:
+                print(json.dumps(result, indent=2))
+            else:
+                print(f"  applied   targets={result['applied']['targets']} "
+                      f"posts={result['applied']['posts']} "
+                      f"campaigns={result['applied']['campaigns']} "
+                      f"dry_run={result['dry_run']}")
+                print(f"  journal   {result['journal']}")
+    finally:
+        conn.close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
