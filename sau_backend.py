@@ -475,29 +475,20 @@ _frontend_public_dir = _frontend_source_dir / 'public'
 
 
 def _frontend_index_dir() -> Path:
-    if (_frontend_dist_dir / 'index.html').exists():
-        return _frontend_dist_dir
-    if (_frontend_source_dir / 'index.html').exists():
-        return _frontend_source_dir
-    return Path(current_dir)
+    # Resolution lives in sau_app.public_assets so modules outside the repository
+    # root resolve the same paths; imported here to keep the graph acyclic.
+    from sau_app import public_assets
+    return public_assets.index_dir(Path(current_dir))
 
 
 def _frontend_assets_dir() -> Path:
-    if (_frontend_dist_dir / 'assets').exists():
-        return _frontend_dist_dir / 'assets'
-    if (_frontend_public_dir / 'assets').exists():
-        return _frontend_public_dir / 'assets'
-    return Path(current_dir) / 'assets'
+    from sau_app import public_assets
+    return public_assets.assets_dir(Path(current_dir))
 
 
 def _frontend_public_asset(filename: str) -> tuple[Path, str]:
-    dist_candidate = _frontend_dist_dir / filename
-    if dist_candidate.exists():
-        return _frontend_dist_dir, filename
-    public_candidate = _frontend_public_dir / filename
-    if public_candidate.exists():
-        return _frontend_public_dir, filename
-    return _frontend_index_dir(), filename
+    from sau_app import public_assets
+    return public_assets.public_asset(Path(current_dir), filename)
 
 
 @app.route('/assets/<path:filename>')
@@ -563,50 +554,6 @@ def app_icon():
 @app.route('/')
 def index():  # put application's code here
     return _no_cache_html_response(_frontend_index_dir(), Path(current_dir), 'index.html')
-
-
-@app.route('/privacy')
-@app.route('/privacy/')
-@app.route('/privacy-policy.html')
-def privacy_page():
-    directory, filename = _frontend_public_asset('privacy-policy.html')
-    response = send_from_directory(str(directory), filename)
-    response.headers['Cache-Control'] = 'no-store, no-cache, must-revalidate, max-age=0'
-    response.headers['Pragma'] = 'no-cache'
-    response.headers['Expires'] = '0'
-    return response
-
-
-@app.route('/terms')
-@app.route('/terms/')
-@app.route('/terms-of-service.html')
-def terms_page():
-    directory, filename = _frontend_public_asset('terms-of-service.html')
-    response = send_from_directory(str(directory), filename)
-    response.headers['Cache-Control'] = 'no-store, no-cache, must-revalidate, max-age=0'
-    response.headers['Pragma'] = 'no-cache'
-    response.headers['Expires'] = '0'
-    return response
-
-
-@app.route('/data-deletion')
-@app.route('/data-deletion/')
-@app.route('/data-deletion.html')
-def data_deletion_page():
-    """Serve the data deletion instructions page.
-
-    This is a real static document rather than the SPA shell: the deletion
-    instructions have to be readable by anyone who cannot sign in — that is the
-    whole point of the page — and by the crawlers that platform review teams use
-    to check the URL. The in-app ``/#/data-deletion`` route still exists for
-    signed-in users.
-    """
-    directory, filename = _frontend_public_asset('data-deletion.html')
-    response = send_from_directory(str(directory), filename)
-    response.headers['Cache-Control'] = 'no-store, no-cache, must-revalidate, max-age=0'
-    response.headers['Pragma'] = 'no-cache'
-    response.headers['Expires'] = '0'
-    return response
 
 
 @app.route('/robots.txt')

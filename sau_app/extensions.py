@@ -74,6 +74,13 @@ def init_extensions(app: Flask, *, environ: Mapping[str, str] | None = None) -> 
     if "sau_health" not in app.blueprints:
         app.register_blueprint(health_bp)
 
+    # Public legal pages. Static documents that must be readable without a
+    # session, so they are registered with the other unconditional blueprints.
+    from .blueprints.legal import legal_bp
+
+    if "sau_legal" not in app.blueprints:
+        app.register_blueprint(legal_bp)
+
     # Google login blueprint — a no-op unless SAU_GOOGLE_LOGIN_ENABLED is set.
     from .auth import register_auth  # local import: pulls in SQLAlchemy/auth stack
 

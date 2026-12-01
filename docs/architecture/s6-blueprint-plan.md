@@ -1,11 +1,11 @@
 # S6 — splitting the monolith (measured plan)
 
-Status: **ratchet installed, no routes moved yet.** This file records what is
+Status: **step 1-2 done** -- `sau_app/public_assets.py` and `blueprints/legal.py` extracted; the monolith is 149 routes / 9,851 lines. This file records what is
 actually in `sau_backend.py` and the order in which it can leave safely.
 
 ## What is there
 
-9,904 lines, **152 routed functions**, **0 blueprints**, app created at line 144.
+9,851 lines, **149 routed functions**, **1 blueprint** (`sau_legal`), app created at line 144.
 
 Per-prefix counts below count *decorator lines*, so a route with alias
 URLs (e.g. `/privacy` and `/privacy-policy.html`) is counted more than once.
@@ -74,6 +74,6 @@ Each step is one commit, gated and deployed on its own, and must lower
 
 ## Enforcement
 
-`tests/test_monolith_budget.py` fails if the route count exceeds 152 or the file
-exceeds 9,904 lines. New endpoints belong in a blueprint; raising a budget is a
+`tests/test_monolith_budget.py` fails if the route count exceeds 149 or the file
+exceeds 9,851 lines. New endpoints belong in a blueprint; raising a budget is a
 deliberate decision, not an accident.
