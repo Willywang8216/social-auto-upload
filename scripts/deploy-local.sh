@@ -148,12 +148,12 @@ restore_images() {
   local rollback=(docker compose --project-directory "$RUNTIME" -p "$PROJECT"
     -f "$RELEASE_DIR/baseline/compose.json" -f "$RELEASE_DIR/baseline/images.json")
   if [[ -n "$OLD_WORKER" ]]; then
-    "${rollback[@]}" up -d --force-recreate --pull never --no-deps social-auto-upload worker >>"$DETAIL_LOG" 2>&1 || return 1
+    "${rollback[@]}" up -d --force-recreate --pull never --remove-orphans --no-deps social-auto-upload worker >>"$DETAIL_LOG" 2>&1 || return 1
     [[ "$(docker inspect -f '{{.Image}}' "$WORKER")" == "$OLD_WORKER" ]] || return 1
   else
     # Legacy web embeds publishers and ignores the pause. Restore its image but
     # DO NOT start it automatically against an uncertain/newer database.
-    "${rollback[@]}" up --no-start --force-recreate --pull never --no-deps social-auto-upload >>"$DETAIL_LOG" 2>&1 || return 1
+    "${rollback[@]}" up --no-start --force-recreate --pull never --remove-orphans --no-deps social-auto-upload >>"$DETAIL_LOG" 2>&1 || return 1
   fi
   [[ "$(docker inspect -f '{{.Image}}' "$WEB")" == "$OLD_WEB" ]]
 }
@@ -489,7 +489,7 @@ PY
   # pair uses exact, locally verified image IDs and pull_policy: never instead.
   "${COMPOSE[@]}" run --rm --no-deps --entrypoint python -e SAU_PROCESS_ROLE=web social-auto-upload -m myUtils.db_bootstrap >>"$DETAIL_LOG" 2>&1
   log 'Starting the matched web/worker pair (no pulls, no dependency restarts).'
-  "${COMPOSE[@]}" up -d --force-recreate --pull never --no-deps social-auto-upload worker >>"$DETAIL_LOG" 2>&1
+  "${COMPOSE[@]}" up -d --force-recreate --pull never --remove-orphans --no-deps social-auto-upload worker >>"$DETAIL_LOG" 2>&1
   LEGACY=0
   wait_ready paused || fail 'Paused readiness/schema/heartbeat/revision gate failed.'
 fi
