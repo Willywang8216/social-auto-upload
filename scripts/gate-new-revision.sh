@@ -136,4 +136,14 @@ done
 
 mkdir -p "$RECEIPTS"
 cp -a "$OUT/." "$RECEIPTS/"
+# Hygiene: the debris this run just created. Stopped gate containers, the build
+# cache the build regenerated, and release bundles past the documented keep-5.
+# Without this, three deploys quietly refill 2 GB of cache and drift the bundle
+# count from 5 to 8 -- hygiene that depends on someone remembering decays.
+docker ps -aq --filter "name=sau-gates-${SHORT}-" --filter status=exited 2>/dev/null \
+  | xargs -r docker rm -f >/dev/null 2>&1 || true
+docker buildx prune -f --builder sau-release >/dev/null 2>&1 || true
+ls -1dt "$ROOT/backups/releases"/*/ 2>/dev/null | tail -n +6 | xargs -r rm -rf
+log "post-gate cleanup done (gate containers, build cache, bundle retention)"
+
 log "receipts ready for $SHORT; ci-watch will deploy on its next tick"
