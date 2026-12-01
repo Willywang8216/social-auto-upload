@@ -81,6 +81,13 @@ def init_extensions(app: Flask, *, environ: Mapping[str, str] | None = None) -> 
     if "sau_legal" not in app.blueprints:
         app.register_blueprint(legal_bp)
 
+    # Hashed Vite chunks, icons, robots and sitemap. Served by the app so the
+    # no-store policy cannot be lost to a proxy default.
+    from .blueprints.static_assets import static_bp
+
+    if "sau_static" not in app.blueprints:
+        app.register_blueprint(static_bp)
+
     # Google login blueprint — a no-op unless SAU_GOOGLE_LOGIN_ENABLED is set.
     from .auth import register_auth  # local import: pulls in SQLAlchemy/auth stack
 

@@ -481,29 +481,6 @@ def _frontend_index_dir() -> Path:
     return public_assets.index_dir(Path(current_dir))
 
 
-def _frontend_assets_dir() -> Path:
-    from sau_app import public_assets
-    return public_assets.assets_dir(Path(current_dir))
-
-
-def _frontend_public_asset(filename: str) -> tuple[Path, str]:
-    from sau_app import public_assets
-    return public_assets.public_asset(Path(current_dir), filename)
-
-
-@app.route('/assets/<path:filename>')
-def custom_static(filename):
-    response = send_from_directory(str(_frontend_assets_dir()), filename)
-    # Force revalidation on every request — never serve a stale chunk from a
-    # downstream cache (Cloudflare edge, Nginx proxy, browser). Vite's content
-    # hash means we *want* the edge to revalidate aggressively, then short-
-    # circuit with a 304 if the chunk is unchanged.
-    response.headers['Cache-Control'] = 'no-store, no-cache, must-revalidate, max-age=0'
-    response.headers['Pragma'] = 'no-cache'
-    response.headers['Expires'] = '0'
-    return response
-
-
 def _no_cache_html_response(path: Path, fallback_dir: Path, filename: str = 'index.html'):
     """Serve ``filename`` from ``path`` (falling back to ``fallback_dir``)
     with headers that prevent Cloudflare and any downstream proxy from
@@ -521,55 +498,9 @@ def _no_cache_html_response(path: Path, fallback_dir: Path, filename: str = 'ind
     return response
 
 
-@app.route('/favicon.ico')
-def favicon():
-    directory, filename = _frontend_public_asset('vite.svg')
-    response = send_from_directory(str(directory), filename)
-    response.headers['Cache-Control'] = 'no-store, no-cache, must-revalidate, max-age=0'
-    response.headers['Pragma'] = 'no-cache'
-    response.headers['Expires'] = '0'
-    return response
-
-
-@app.route('/vite.svg')
-def vite_svg():
-    directory, filename = _frontend_public_asset('vite.svg')
-    response = send_from_directory(str(directory), filename)
-    response.headers['Cache-Control'] = 'no-store, no-cache, must-revalidate, max-age=0'
-    response.headers['Pragma'] = 'no-cache'
-    response.headers['Expires'] = '0'
-    return response
-
-
-@app.route('/socialupload-app-icon.png')
-def app_icon():
-    directory, filename = _frontend_public_asset('socialupload-app-icon.png')
-    response = send_from_directory(str(directory), filename)
-    response.headers['Cache-Control'] = 'no-store, no-cache, must-revalidate, max-age=0'
-    response.headers['Pragma'] = 'no-cache'
-    response.headers['Expires'] = '0'
-    return response
-
-
 @app.route('/')
 def index():  # put application's code here
     return _no_cache_html_response(_frontend_index_dir(), Path(current_dir), 'index.html')
-
-
-@app.route('/robots.txt')
-def robots_txt():
-    directory, filename = _frontend_public_asset('robots.txt')
-    response = send_from_directory(str(directory), filename)
-    response.headers['Cache-Control'] = 'no-store, no-cache, must-revalidate, max-age=0'
-    return response
-
-
-@app.route('/sitemap.xml')
-def sitemap_xml():
-    directory, filename = _frontend_public_asset('sitemap.xml')
-    response = send_from_directory(str(directory), filename)
-    response.headers['Cache-Control'] = 'no-store, no-cache, must-revalidate, max-age=0'
-    return response
 
 
 @app.route('/api/data-deletion-request', methods=['POST'])
