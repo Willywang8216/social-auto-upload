@@ -39,6 +39,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from myUtils import campaign_delivery, jobs
+from sau_core import states
 
 DB_PATH = Path(__file__).resolve().parent.parent / "db" / "database.db"
 JOURNAL_DIR = Path(__file__).resolve().parent.parent / "logs" / "queue-doctor"
@@ -448,6 +449,7 @@ def report(conn: sqlite3.Connection, now: str) -> dict:
             "posts": len(plan_post_repairs(conn)),
             "campaigns": len(plan_campaign_repairs(conn)),
         },
+        "state_violations": states.summary(conn),
         "unclaimable_due": explain_unclaimable(conn, now),
     }
 
@@ -462,6 +464,9 @@ def _print_human(payload: dict) -> None:
     planned = payload["planned_repairs"]
     print(f"  planned   targets={planned['targets']} jobs={planned['jobs']} "
           f"posts={planned['posts']} campaigns={planned['campaigns']}")
+    violations = payload.get("state_violations") or {}
+    if violations and not violations.get("ok", True):
+        print(f"  ILLEGAL   {violations['violations']} state violation(s) -- run --json for detail")
     due = payload["unclaimable_due"]
     print(f"  due now   {len(due)}")
     for item in due[:15]:
