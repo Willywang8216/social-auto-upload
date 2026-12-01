@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from sau_core import timeframe
+
 import base64
 import hashlib
 import hmac
@@ -486,17 +488,13 @@ def _utc_now() -> datetime:
 
 
 def _parse_iso_datetime(value: str | None) -> datetime | None:
+    """Publisher timestamps: a naive value is UTC (see sau_core.timeframe)."""
     if not value:
         return None
     try:
-        if value.endswith('Z'):
-            value = value[:-1] + '+00:00'
-        parsed = datetime.fromisoformat(value)
+        return timeframe.parse_utc(value)
     except ValueError:
         return None
-    if parsed.tzinfo is None:
-        return parsed.replace(tzinfo=timezone.utc)
-    return parsed.astimezone(timezone.utc)
 
 
 def _token_expiry_from_payload(payload: dict, key: str) -> str:

@@ -5,6 +5,8 @@ Media restoration and platform-specific credential refresh belong to the executo
 """
 from __future__ import annotations
 
+from sau_core import timeframe
+
 import sqlite3
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -107,17 +109,18 @@ def _check_token_validity(account, platform: str, config: dict) -> tuple[bool, s
 
 
 def _parse_iso_datetime(value: str):
+    """Legacy credential expiry: a naive value is the operator's wall time.
+
+    Behaviour is unchanged; ``sau_core.timeframe`` now owns the convention so
+    the difference from schedule timestamps (naive means UTC) is explicit
+    instead of depending on the container's TZ.
+    """
     if not value or not str(value).strip():
         return None
     try:
-        parsed = datetime.fromisoformat(str(value).strip().replace("Z", "+00:00"))
-    except (ValueError, TypeError):
+        return timeframe.parse_legacy_local(value)
+    except ValueError:
         return None
-    # Preserve the publisher's legacy convention: naive token expiries were
-    # local wall time. New expiries have offsets; comparisons are always aware.
-    if parsed.tzinfo is None:
-        parsed = parsed.astimezone()
-    return parsed.astimezone(timezone.utc)
 
 
 def _check_media_accessible(payload: dict, db_path: Path) -> tuple[bool, str]:

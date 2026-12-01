@@ -23,6 +23,8 @@ target execution on top of it.
 
 from __future__ import annotations
 
+from sau_core import timeframe
+
 import os
 import copy
 import hashlib
@@ -207,21 +209,8 @@ _ISO_DATETIME = re.compile(
 
 
 def _utc_datetime(value: datetime | str) -> datetime:
-    if isinstance(value, datetime):
-        parsed = value
-    elif isinstance(value, str) and _ISO_DATETIME.fullmatch(value.strip()):
-        try:
-            parsed = datetime.fromisoformat(value.strip().replace("Z", "+00:00"))
-        except ValueError as exc:
-            raise ValueError("scheduleAt must be a valid ISO datetime") from exc
-    else:
-        raise ValueError("scheduleAt must be a valid ISO datetime")
-    if parsed.tzinfo is not None:
-        try:
-            parsed = parsed.astimezone(timezone.utc).replace(tzinfo=None)
-        except (ValueError, OverflowError) as exc:
-            raise ValueError("scheduleAt is outside the supported UTC datetime range") from exc
-    return parsed
+    """Naive UTC -- the storage form for every schedule column."""
+    return timeframe.parse_utc(value, field="scheduleAt").replace(tzinfo=None)
 
 
 def _seconds(value: float, *, positive: bool = False) -> float:
