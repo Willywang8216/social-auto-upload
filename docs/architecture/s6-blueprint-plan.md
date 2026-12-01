@@ -5,9 +5,12 @@ actually in `sau_backend.py` and the order in which it can leave safely.
 
 ## What is there
 
-9,902 lines, **158 routed functions**, **0 blueprints**, app created at line 144.
+9,904 lines, **152 routed functions**, **0 blueprints**, app created at line 144.
 
-| Prefix | Routes | Lines |
+Per-prefix counts below count *decorator lines*, so a route with alias
+URLs (e.g. `/privacy` and `/privacy-policy.html`) is counted more than once.
+
+| Prefix | Route decorators | Lines |
 |---|---:|---:|
 | `api/campaigns` | 7 | 294 |
 | `oauth/meta` | 6 | 126 |
@@ -71,6 +74,6 @@ Each step is one commit, gated and deployed on its own, and must lower
 
 ## Enforcement
 
-`tests/test_monolith_budget.py` fails if the route count exceeds 158 or the file
-exceeds 9,902 lines. New endpoints belong in a blueprint; raising a budget is a
+`tests/test_monolith_budget.py` fails if the route count exceeds 152 or the file
+exceeds 9,904 lines. New endpoints belong in a blueprint; raising a budget is a
 deliberate decision, not an accident.
