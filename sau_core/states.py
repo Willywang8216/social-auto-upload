@@ -125,6 +125,44 @@ def audit(conn: sqlite3.Connection) -> list[dict]:
             })
     except sqlite3.Error:
         pass
+
+    # A cancelled target that still carries provider evidence may already be
+    # live on the platform: cancelling is a scheduling decision, not proof of
+    # non-delivery. Live data holds rows in exactly this shape.
+    try:
+        n = conn.execute(
+            "SELECT COUNT(*) FROM publish_job_targets "
+            "WHERE status='cancelled' AND checkpoint_json IS NOT NULL "
+            "AND json_valid(checkpoint_json) "
+            "AND (json_extract(checkpoint_json,'$.provider_receipt') IS NOT NULL "
+            "     OR json_extract(checkpoint_json,'$.completed_operations') IS NOT NULL)"
+        ).fetchone()[0]
+        if n:
+            findings.append({
+                "check": "cancelled target carries provider evidence",
+                "table": "publish_job_targets",
+                "value": "cancelled",
+                "rows": n,
+            })
+    except sqlite3.Error:
+        pass
+
+    # A post that is merely 'ready' but already points at a job contradicts
+    # itself: it either has not been submitted, or it has.
+    try:
+        n = conn.execute(
+            "SELECT COUNT(*) FROM campaign_posts "
+            "WHERE status='ready' AND last_published_job_id IS NOT NULL"
+        ).fetchone()[0]
+        if n:
+            findings.append({
+                "check": "ready post already linked to a job",
+                "table": "campaign_posts",
+                "value": "ready",
+                "rows": n,
+            })
+    except sqlite3.Error:
+        pass
     return findings
 
 

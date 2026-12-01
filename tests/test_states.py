@@ -100,3 +100,22 @@ def test_audit_never_writes(db):
     before = db.total_changes
     states.audit(db)
     assert db.total_changes == before
+
+
+def test_cancelled_target_with_a_receipt_is_reported(db):
+    _job(db, 5, "cancelled")
+    _target(db, 5, 5, "cancelled")
+    db.execute(
+        "UPDATE publish_job_targets SET checkpoint_json=? WHERE id=5",
+        ('{"provider_receipt": {"id": "abc"}}',))
+    findings = states.audit(db)
+    assert any("provider evidence" in f["check"] for f in findings)
+
+
+def test_ready_post_linked_to_a_job_is_reported(db):
+    db.execute("INSERT INTO campaigns (id, profile_id, media_group_id, status) VALUES (6,1,1,'publishing')")
+    db.execute(
+        "INSERT INTO campaign_posts (id, campaign_id, platform, status, last_published_job_id)"
+        " VALUES (6,6,'twitter','ready',6)")
+    findings = states.audit(db)
+    assert any("ready post" in f["check"] for f in findings)
