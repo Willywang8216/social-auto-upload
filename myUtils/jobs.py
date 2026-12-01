@@ -1076,6 +1076,13 @@ def _write_target_state(
     checkpoint_json=None, delivery_state=None, alert_max_attempts=None,
 ) -> bool:
     """Caller holds BEGIN IMMEDIATE; still fence by the selected generation."""
+    # Every writer of this column funnels through here, so this is where a
+    # typo becomes an exception instead of a row the audit finds weeks later.
+    # Deliberately Python-level, not a schema trigger: recovery tests and
+    # operators legitimately need to fabricate odd rows, and refusing raw SQL
+    # would block them (that is why migration 0030 was reverted).
+    if status not in TARGET_STATES:
+        raise ValueError(f"refusing to write unknown target status: {status!r}")
     cursor = conn.execute(
         """
         UPDATE publish_job_targets

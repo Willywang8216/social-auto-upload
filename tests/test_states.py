@@ -119,3 +119,17 @@ def test_ready_post_linked_to_a_job_is_reported(db):
         " VALUES (6,6,'twitter','ready',6)")
     findings = states.audit(db)
     assert any("ready post" in f["check"] for f in findings)
+
+
+def test_the_two_vocabularies_are_the_same():
+    """jobs.py keeps its own literal set; it must not drift from sau_core."""
+    from myUtils import jobs
+
+    assert set(jobs.TARGET_STATES) == set(states.TARGET_STATES)
+
+
+def test_write_target_state_refuses_an_unknown_status():
+    from myUtils import jobs
+
+    with pytest.raises(ValueError, match="unknown target status"):
+        jobs._write_target_state(db, {"id": 1, "lease_token": None, "checkpoint_json": "{}"}, "weird")
