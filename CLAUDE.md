@@ -269,3 +269,29 @@ Account mapping: **RYAN** = `ryanbossomhot@yahoo.com.tw` (zones `iamwillywang.co
 **Rule: when a task needs an external service, check `~/.claude.json` and
 `~/.claude/secrets.json` FIRST.** Do not ask the operator for a credential that is
 already on the box.
+
+## Housekeeping is part of the work, not a follow-up
+
+**Never leave intermediate, stale, residual, redundant or useless files behind.**
+This repository accumulated 11 GB of them once — ad-hoc `database.db.bak-*`
+copies, hidden snapshot directories inside `data/`, superseded release bundles,
+one-off experiment images, and gate containers from abandoned runs. None of it
+was needed; all of it made the system harder to reason about.
+
+Rules that follow from that:
+
+- **One snapshot per purpose.** A release bundle already contains a verified
+  SQLite snapshot. Delete ad-hoc `*.bak-*` copies once the bundle exists.
+- **Release bundles: keep 5.** Gate receipts: keep only the current revision
+  (plus the previous). Deploy logs and queue-doctor journals: keep the newest
+  handful, not the complete history.
+- **No one-off repair scripts in the home directory.** Extend
+  `myUtils/queue_doctor.py` instead — it journals and is idempotent. If a script
+  is genuinely one-use, delete it in the same session that runs it.
+- **Containers and build cache are debris too.** A failed gate must not leave
+  containers behind; `gate-new-revision.sh` now traps them on exit.
+- **`docker image prune` is unsafe on this host** — two "dangling" images back
+  running containers (`download-proxy`, `engvoc-redis`). Prune tags explicitly.
+- **Ask before deleting anything unique.** Archived snapshots, provider OAuth
+  bundles, `videoFile/_sau_verified_recovery_*` and the two registered
+  `ops/verification` worktrees are evidence, not clutter.

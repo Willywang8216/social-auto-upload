@@ -51,6 +51,17 @@ fi
 git fetch -q origin || { log "git fetch failed; retrying next tick"; exit 0; }
 TARGET="$(git rev-parse origin/main)"
 SHORT="${TARGET:0:12}"
+
+# Remove this run's gate containers whatever the outcome. The success path
+# already pruned them, but a *failed* gate kept its containers: nine of them had
+# accumulated by 2026-12-01, each holding an exited container and its writable
+# layer. Receipts and logs live in ops/verification, so nothing evidential is
+# lost by removing the container.
+cleanup_containers() {
+  docker ps -aq --filter "name=sau-gates-${SHORT}-" --filter status=exited 2>/dev/null \
+    | xargs -r docker rm -f >/dev/null 2>&1 || true
+}
+trap cleanup_containers EXIT
 RECEIPTS="$LOG_DIR/releases/gates/$TARGET"
 
 if [[ -f "$RECEIPTS/backend-3.12.json" && -f "$RECEIPTS/backend-3.13.json" \
