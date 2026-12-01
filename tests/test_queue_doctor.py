@@ -159,7 +159,7 @@ def test_dry_run_writes_no_rows(db, tmp_path):
 
     result = queue_doctor.apply_repairs(db, journal_dir=tmp_path / "j", dry_run=True)
 
-    assert result["applied"] == {"targets": 0, "posts": 0, "campaigns": 0}
+    assert result["applied"] == {"targets": 0, "jobs": 0, "posts": 0, "campaigns": 0}
     assert result["planned"]["posts"] == 1
     assert db.execute("SELECT status FROM campaign_posts WHERE id=8").fetchone()[0] == "queued"
     assert Path(result["journal"]).exists()
@@ -171,3 +171,28 @@ def test_report_explains_unclaimable_target(db):
     payload = queue_doctor.report(db, "2026-12-01T00:00:00")
     entry = next(item for item in payload["unclaimable_due"] if item["target_id"] == 9)
     assert any("job is succeeded" in reason for reason in entry["reasons"])
+
+
+def test_pending_job_with_only_terminal_targets_is_settled(db, tmp_path):
+    # The worker rewrites a pending job's post to "queued" on every recount, so
+    # the projection cannot settle until the job itself is finalised.
+    _job(db, 20, "pending")
+    _target(db, 20, 20, "needs_review")
+    _campaign(db, 20, "publishing")
+    _post(db, 20, 20, "queued", 20)
+
+    result = queue_doctor.apply_repairs(db, journal_dir=tmp_path / "j", dry_run=False)
+    assert result["applied"]["jobs"] == 1
+
+    assert db.execute("SELECT status FROM publish_jobs WHERE id=20").fetchone()[0] == "needs_review"
+    assert db.execute("SELECT status FROM campaign_posts WHERE id=20").fetchone()[0] == "needs_review"
+    assert db.execute("SELECT status FROM campaigns WHERE id=20").fetchone()[0] == "needs_review"
+
+    second = queue_doctor.apply_repairs(db, journal_dir=tmp_path / "j", dry_run=False)
+    assert second["planned"] == {"targets": 0, "jobs": 0, "posts": 0, "campaigns": 0}
+
+
+def test_job_with_a_live_target_is_not_settled(db):
+    _job(db, 21, "pending")
+    _target(db, 21, 21, "pending")
+    assert queue_doctor.plan_job_repairs(db) == []
