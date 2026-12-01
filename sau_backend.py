@@ -299,27 +299,14 @@ def _verify_tiktok_signature(raw_body: bytes, header_value: str | None) -> tuple
 
 
 def _legacy_db_missing_required_tables(db_path: Path) -> bool:
-    with _db_connection(db_path) as conn:
-        rows = conn.execute(
-            "SELECT name FROM sqlite_master "
-            "WHERE type = 'table' AND name IN (?, ?)",
-            tuple(sorted(LEGACY_DB_REQUIRED_TABLES)),
-        ).fetchall()
-    existing_tables = {row[0] for row in rows}
-    return not LEGACY_DB_REQUIRED_TABLES.issubset(existing_tables)
+    from sau_app import db_context
+    return db_context.missing_required_tables(db_path)
 
 
 def _ensure_legacy_db_ready() -> Path:
-    """Create the legacy DB/schema on first run or after partial init."""
-
-    db_path = _get_legacy_db_path()
-    db_path.parent.mkdir(parents=True, exist_ok=True)
-
-    if not db_path.exists() or _legacy_db_missing_required_tables(db_path):
-        from myUtils.db_bootstrap import bootstrap
-
-        bootstrap(db_path)
-    return db_path
+    """Resolve the path here (tests patch ``_get_legacy_db_path``), prepare it there."""
+    from sau_app import db_context
+    return db_context.ensure_ready(_get_legacy_db_path())
 
 
 # ---------------------------------------------------------------------------
