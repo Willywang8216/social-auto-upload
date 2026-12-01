@@ -39,7 +39,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from myUtils import campaign_delivery, jobs
-from sau_core import states
+from sau_core import failure, states
 
 DB_PATH = Path(__file__).resolve().parent.parent / "db" / "database.db"
 JOURNAL_DIR = Path(__file__).resolve().parent.parent / "logs" / "queue-doctor"
@@ -266,6 +266,35 @@ def plan_job_repairs(conn: sqlite3.Connection) -> list[dict]:
     return changes
 
 
+# ------------------------------------------------------------- failure  guidance
+
+def failure_guidance(conn: sqlite3.Connection) -> list[dict]:
+    """Group non-terminal rows by stored category and say who acts next.
+
+    Guidance is descriptive only: it maps a category the queue already wrote
+    onto an owner and an action. It never decides retryability -- that is
+    ``myUtils.failure_classification``'s job, and having two opinions about the
+    same failure is how this codebase collected most of its scars.
+    """
+    out: list[dict] = []
+    for row in conn.execute(
+        "SELECT COALESCE(error_category,'') AS category, status, COUNT(*) AS n "
+        "  FROM publish_job_targets "
+        " WHERE status IN ('failed','blocked','needs_review','retrying') "
+        " GROUP BY 1,2 ORDER BY n DESC"
+    ):
+        advice = failure.guidance(row["category"])
+        out.append({
+            "category": row["category"] or None,
+            "status": row["status"],
+            "rows": row["n"],
+            "code": advice.code,
+            "owner": advice.owner,
+            "next_action": advice.next_action,
+        })
+    return out
+
+
 # -------------------------------------------------------- unclaimable  report
 
 def explain_unclaimable(conn: sqlite3.Connection, now: str) -> list[dict]:
@@ -453,6 +482,7 @@ def report(conn: sqlite3.Connection, now: str) -> dict:
             "campaigns": len(plan_campaign_repairs(conn)),
         },
         "state_violations": states.summary(conn),
+        "failure_guidance": failure_guidance(conn),
         "unclaimable_due": explain_unclaimable(conn, now),
     }
 
@@ -470,6 +500,13 @@ def _print_human(payload: dict) -> None:
     violations = payload.get("state_violations") or {}
     if violations and not violations.get("ok", True):
         print(f"  ILLEGAL   {violations['violations']} state violation(s) -- run --json for detail")
+    guidance = payload.get("failure_guidance") or []
+    if guidance:
+        print("  failures ")
+        for item in guidance:
+            label = item["code"] if item["category"] else "unclassified"
+            print(f"    {item['rows']:>4} {item['status']:<13} {label:<40} "
+                  f"[{item['owner']}] {item['next_action'][:78]}")
     due = payload["unclaimable_due"]
     print(f"  due now   {len(due)}")
     for item in due[:15]:
