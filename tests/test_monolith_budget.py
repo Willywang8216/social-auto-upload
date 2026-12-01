@@ -21,8 +21,8 @@ SOURCE = Path(__file__).resolve().parent.parent / "sau_backend.py"
 
 #: Measured 2026-12-01, lowered when the legal routes moved to a blueprint.
 #: Only ever lower.
-ROUTE_BUDGET = 114
-LINE_BUDGET = 8410
+ROUTE_BUDGET = 99
+LINE_BUDGET = 7889
 
 
 def _route_names(tree: ast.Module) -> list[str]:

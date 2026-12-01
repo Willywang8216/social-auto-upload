@@ -101,6 +101,12 @@ def init_extensions(app: Flask, *, environ: Mapping[str, str] | None = None) -> 
     if "sau_campaigns" not in app.blueprints:
         app.register_blueprint(campaigns_bp)
 
+    # Direct upload, Spaces registration, the multipart ceremony, media assets.
+    from .blueprints.media import media_bp
+
+    if "sau_media" not in app.blueprints:
+        app.register_blueprint(media_bp)
+
     # Google login blueprint — a no-op unless SAU_GOOGLE_LOGIN_ENABLED is set.
     from .auth import register_auth  # local import: pulls in SQLAlchemy/auth stack
 
