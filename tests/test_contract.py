@@ -135,3 +135,50 @@ def test_publish_health_mirrors_the_contract_literals():
     assert f"parent_status IN ({contract.sql_in(contract.LIVE_JOB_STATES)})" in cte
     assert (f"campaign_status NOT IN ({contract.sql_in(contract.BLOCKED_CAMPAIGN_STATES)})"
             in cte)
+
+
+# --------------------------- vocabulary drift pins ---------------------------
+# Three modules name the same queue vocabulary: ``sau_core.states`` is the
+# statement of record, ``sau_core.contract`` carries the claim rule, and
+# ``myUtils.jobs`` keeps named constants because the worker and the recovery
+# tooling import them. A state added to one and not the others changes what the
+# audit calls terminal versus what the worker will still claim -- so every
+# duplicate is pinned here rather than trusted.
+
+
+def test_jobs_claimable_matches_the_contract():
+    from myUtils import jobs
+
+    assert set(jobs.TARGET_CLAIMABLE) == set(contract.CLAIMABLE_TARGET_STATES)
+
+
+def test_contract_claimable_is_live_targets_without_running():
+    from sau_core import states
+
+    assert set(contract.CLAIMABLE_TARGET_STATES) == set(states.LIVE_TARGETS) - {"running"}
+
+
+def test_jobs_target_states_match_the_state_vocabulary():
+    from myUtils import jobs
+    from sau_core import states
+
+    assert set(jobs.TARGET_STATES) == set(states.TARGET_STATES)
+
+
+def test_jobs_terminal_matches_the_state_vocabulary():
+    from myUtils import jobs
+    from sau_core import states
+
+    assert set(jobs.TARGET_TERMINAL) == set(states.TERMINAL_TARGETS)
+
+
+def test_job_terminal_matches_the_target_terminals():
+    from myUtils import jobs
+
+    assert set(jobs.JOB_TERMINAL) == set(jobs.TARGET_TERMINAL)
+
+
+def test_terminal_targets_are_never_claimable():
+    from sau_core import states
+
+    assert set(states.TERMINAL_TARGETS).isdisjoint(contract.CLAIMABLE_TARGET_STATES)
