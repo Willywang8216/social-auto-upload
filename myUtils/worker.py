@@ -2722,6 +2722,27 @@ def _persist_rotated_config(account, updated_config, *, payload: dict | None = N
         token_state.commit_success(account, changes, db_path=db_path)
 
 
+async def _run_prepared_publisher(label: str, publisher, *, account, payload):
+    """Run a prepared publisher that only needs a structured account.
+
+    The per-platform label stays in the operator-facing error so a refusal still
+    names the publisher; everything else about these wrappers was identical.
+    """
+    if account is None:
+        raise ValueError(f"Prepared {label} publish requires a structured account")
+    return await asyncio.to_thread(publisher, account, payload)
+
+
+async def _run_rotating_prepared_publisher(label: str, publisher, *, account, payload):
+    """As above, and persist any OAuth config the publisher rotated."""
+    if account is None:
+        raise ValueError(f"Prepared {label} publish requires a structured account")
+    result = await asyncio.to_thread(publisher, account, payload)
+    updated_config = result.get("updated_config") if isinstance(result, dict) else None
+    _persist_rotated_config(account, updated_config, payload=payload)
+    return result
+
+
 async def _publish_prepared_twitter(
     platform: str,
     payload: dict,
@@ -2805,9 +2826,8 @@ async def _publish_prepared_telegram(
     account,
     account_file: Path | None,
 ) -> None:
-    if account is None:
-        raise ValueError("Prepared Telegram publish requires a structured account")
-    return await asyncio.to_thread(prepared_publishers.publish_telegram_sync, account, payload)
+    return await _run_prepared_publisher(
+        "Telegram", prepared_publishers.publish_telegram_sync, account=account, payload=payload)
 
 
 async def _publish_prepared_reddit(
@@ -2879,9 +2899,8 @@ async def _publish_prepared_youtube(
     account,
     account_file: Path | None,
 ) -> None:
-    if account is None:
-        raise ValueError("Prepared YouTube publish requires a structured account")
-    return await asyncio.to_thread(prepared_publishers.publish_youtube_sync, account, payload)
+    return await _run_prepared_publisher(
+        "YouTube", prepared_publishers.publish_youtube_sync, account=account, payload=payload)
 
 
 async def _publish_prepared_tiktok(platform, payload, target, *, account, account_file):
@@ -2976,12 +2995,8 @@ async def _publish_prepared_facebook(
     account,
     account_file: Path | None,
 ) -> None:
-    if account is None:
-        raise ValueError("Prepared Facebook publish requires a structured account")
-    result = await asyncio.to_thread(prepared_publishers.publish_facebook_sync, account, payload)
-    updated_config = result.get('updated_config') if isinstance(result, dict) else None
-    _persist_rotated_config(account, updated_config, payload=payload)
-    return result
+    return await _run_rotating_prepared_publisher(
+        "Facebook", prepared_publishers.publish_facebook_sync, account=account, payload=payload)
 
 
 async def _publish_prepared_instagram(
@@ -2992,12 +3007,8 @@ async def _publish_prepared_instagram(
     account,
     account_file: Path | None,
 ) -> None:
-    if account is None:
-        raise ValueError("Prepared Instagram publish requires a structured account")
-    result = await asyncio.to_thread(prepared_publishers.publish_instagram_sync, account, payload)
-    updated_config = result.get('updated_config') if isinstance(result, dict) else None
-    _persist_rotated_config(account, updated_config, payload=payload)
-    return result
+    return await _run_rotating_prepared_publisher(
+        "Instagram", prepared_publishers.publish_instagram_sync, account=account, payload=payload)
 
 
 async def _publish_prepared_threads(
@@ -3008,12 +3019,8 @@ async def _publish_prepared_threads(
     account,
     account_file: Path | None,
 ) -> None:
-    if account is None:
-        raise ValueError("Prepared Threads publish requires a structured account")
-    result = await asyncio.to_thread(prepared_publishers.publish_threads_sync, account, payload)
-    updated_config = result.get('updated_config') if isinstance(result, dict) else None
-    _persist_rotated_config(account, updated_config, payload=payload)
-    return result
+    return await _run_rotating_prepared_publisher(
+        "Threads", prepared_publishers.publish_threads_sync, account=account, payload=payload)
 
 
 async def _publish_prepared_discord(
@@ -3024,9 +3031,8 @@ async def _publish_prepared_discord(
     account,
     account_file: Path | None,
 ) -> None:
-    if account is None:
-        raise ValueError("Prepared Discord publish requires a structured account")
-    return await asyncio.to_thread(prepared_publishers.publish_discord_sync, account, payload)
+    return await _run_prepared_publisher(
+        "Discord", prepared_publishers.publish_discord_sync, account=account, payload=payload)
 
 
 async def _publish_prepared_patreon(
@@ -3098,9 +3104,8 @@ async def _publish_prepared_teaching_blog(
     account,
     account_file: Path | None,
 ) -> None:
-    if account is None:
-        raise ValueError("Prepared Teaching Blog publish requires a structured account")
-    return await asyncio.to_thread(prepared_publishers.publish_teaching_blog_sync, account, payload)
+    return await _run_prepared_publisher(
+        "Teaching Blog", prepared_publishers.publish_teaching_blog_sync, account=account, payload=payload)
 
 
 async def _publish_prepared_nw_sw_blog(
@@ -3111,9 +3116,8 @@ async def _publish_prepared_nw_sw_blog(
     account,
     account_file: Path | None,
 ) -> None:
-    if account is None:
-        raise ValueError("Prepared NW/SW Blog publish requires a structured account")
-    return await asyncio.to_thread(prepared_publishers.publish_nw_sw_blog_sync, account, payload)
+    return await _run_prepared_publisher(
+        "NW/SW Blog", prepared_publishers.publish_nw_sw_blog_sync, account=account, payload=payload)
 
 
 async def _publish_prepared_bluesky(
@@ -3124,9 +3128,8 @@ async def _publish_prepared_bluesky(
     account,
     account_file: Path | None,
 ) -> None:
-    if account is None:
-        raise ValueError("Prepared Bluesky publish requires a structured account")
-    return await asyncio.to_thread(prepared_publishers.publish_bluesky_sync, account, payload)
+    return await _run_prepared_publisher(
+        "Bluesky", prepared_publishers.publish_bluesky_sync, account=account, payload=payload)
 
 
 async def _publish_prepared_not_implemented(
