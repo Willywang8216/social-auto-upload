@@ -23,7 +23,7 @@ target execution on top of it.
 
 from __future__ import annotations
 
-from sau_core import routing, timeframe
+from sau_core import contract, routing, timeframe
 
 import os
 import copy
@@ -347,32 +347,19 @@ def _chunk(values: Sequence[int], size: int = 400) -> Iterator[Sequence[int]]:
 #: to 11 targets on 2026-10-29 — the auto-publisher creates the campaign and
 #: queues targets immediately, while prep still runs in the background, and the
 #: first scheduled slot was already in the past.
-_NOT_READY_CAMPAIGN_STATES = ("preparing", "needs_review", "draft")
+_NOT_READY_CAMPAIGN_STATES = contract.BLOCKED_CAMPAIGN_STATES
 
 
 def _claimable_clause(now: str) -> tuple[str, list]:
-    """Due submissions or receipt polls; terminal/review parents never reopen.
+    """The claim predicate; the rules live in ``sau_core.contract``.
 
-    SQLite date parsing also handles legacy offsets and fails closed on invalid
-    old schedules. Polls bypass campaign preparation and submission scheduling.
+    This used to be the only copy. ``publish_health`` carried a second one that
+    a comment described as "mirroring" this -- which is how two answers to
+    "what may run now" start. The constants and the clause moved to
+    ``sau_core.contract``; this function remains as the call site the worker,
+    the tests and ``has_claimable_targets`` already use.
     """
-    placeholders = ", ".join("?" * len(_NOT_READY_CAMPAIGN_STATES))
-    return (
-        "status IN (?, ?, ?) "
-        "AND (next_attempt_at IS NULL OR julianday(next_attempt_at) <= julianday(?)) "
-        "AND EXISTS (SELECT 1 FROM publish_jobs j WHERE j.id = publish_job_targets.job_id "
-        "  AND j.status IN (?, ?, ?)) "
-        "AND (status = ? OR ("
-        "  (schedule_at IS NULL OR schedule_at = '' OR julianday(schedule_at) <= julianday(?)) "
-        "  AND NOT EXISTS ("
-        "    SELECT 1 FROM campaign_posts cp JOIN campaigns c ON c.id = cp.campaign_id"
-        "    WHERE ('campaign_post:' || cp.id) = publish_job_targets.file_ref"
-        f"      AND c.status IN ({placeholders})"
-        "  )))",
-        [TARGET_PENDING, TARGET_RETRYING, TARGET_AWAITING_DELIVERY, now,
-         JOB_PENDING, JOB_RUNNING, JOB_AWAITING_DELIVERY, TARGET_AWAITING_DELIVERY,
-         now, *_NOT_READY_CAMPAIGN_STATES],
-    )
+    return contract.claimable_clause(now)
 
 
 def _eligible_targets(conn: sqlite3.Connection, now: str, excluded_accounts=(), *, prepare_ahead_seconds: float = 0):
