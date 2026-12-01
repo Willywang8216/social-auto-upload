@@ -81,9 +81,6 @@ def test_clean_database_has_no_violations(db):
 def test_unknown_status_is_reported(db):
     _job(db, 2, "pending")
     _target(db, 2, 2, "pending")
-    # 0030 installs a guard trigger; this is the only way such a row can still
-    # exist, so drop it to simulate a database written before the guard.
-    db.execute("DROP TRIGGER IF EXISTS publish_job_targets_status_guard_update")
     db.execute("UPDATE publish_job_targets SET status='weird' WHERE id=2")
     findings = states.audit(db)
     assert any(f["table"] == "publish_job_targets" and f["value"] == "weird" for f in findings)
