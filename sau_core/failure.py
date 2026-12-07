@@ -117,6 +117,12 @@ GUIDANCE: dict[str, Guidance] = {
         "The stored bytes do not match the approved checksum. Re-prepare the media; do not "
         "publish the current artifact.",
     ),
+    "campaign_not_ready": Guidance(
+        "campaign_not_ready",
+        OPERATOR,
+        "The campaign is needs_review/cancelled/failed, so this target can never be claimed. "
+        "Fix or re-prepare the campaign; the target itself will not be retried.",
+    ),
     "prerequisite_quota": Guidance(
         "prerequisite_quota",
         SYSTEM,

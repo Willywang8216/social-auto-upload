@@ -16,6 +16,7 @@ OBSERVED = (
     "prerequisite_integrity",
     "prerequisite_quota",
     "prerequisite_transport",
+    "campaign_not_ready",
     "provider_quota",
     "provider_media_mismatch",
 )
