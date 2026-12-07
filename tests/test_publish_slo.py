@@ -83,6 +83,19 @@ def test_successes_make_the_window_healthy(tmp_path):
     assert publish_slo.problems(snap) == []
 
 
+def test_a_transient_probe_is_not_a_dependency_problem(tmp_path):
+    path = _db(tmp_path)
+    conn = sqlite3.connect(path)
+    conn.execute("INSERT INTO publish_dependency_states (scope_key, status, reason) "
+                 "VALUES ('rclone:probing', 'probing', NULL)")
+    conn.execute("INSERT INTO publish_dependency_states (scope_key, status, reason) "
+                 "VALUES ('rclone:dead', 'blocked', 'auth')")
+    conn.commit()
+    conn.close()
+    snap = publish_slo.snapshot(path, now=NOW)
+    assert [row["scope"] for row in snap["dependency_scopes"]] == ["rclone:dead"]
+
+
 def test_due_but_unclaimable_is_reported(tmp_path):
     path = _db(tmp_path)
     conn = sqlite3.connect(path)

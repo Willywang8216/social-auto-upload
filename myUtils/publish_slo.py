@@ -115,7 +115,8 @@ def snapshot(db_path: Path | str = DEFAULT_DB, *, now: datetime | None = None) -
                 {"scope": row[0], "status": row[1], "reason": row[2]}
                 for row in conn.execute(
                     "SELECT scope_key, status, reason FROM publish_dependency_states "
-                    "WHERE COALESCE(status,'') <> 'healthy' ORDER BY updated_at DESC LIMIT 3"
+                    "WHERE status IN ('blocked','failed') AND COALESCE(reason,'') <> '' "
+                    "ORDER BY updated_at DESC LIMIT 3"
                 )
             ]
         except sqlite3.Error:
