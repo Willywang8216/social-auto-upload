@@ -41,7 +41,7 @@ def test_image_bootstrap_ignores_shadowing_data_directory(tmp_path):
     assert result.returncode == 0, result.stderr
     conn = sqlite3.connect(database)
     try:
-        assert conn.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0029_profile_brand_fields"
+        assert conn.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0031_ops_canary_and_guard"
         assert "lease_token" in {row[1] for row in conn.execute("PRAGMA table_info(publish_job_targets)")}
         assert "publish_alert_outbox" in {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     finally:
