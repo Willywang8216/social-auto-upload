@@ -126,6 +126,15 @@ def run(db_keys: list[str], *, publish: bool, dry_run: bool, db_path: Path | Non
                 continue
             if page_text.strip():
                 row["content"] = page_text
+        # An empty body used to become a job with message="", which the worker's
+        # content guard then failed twice a day (01:00 and 07:00 UTC) forever.
+        # A page with no copy is not publishable yet; skip it and say so.
+        empty = [row for row in rows if not str(row.get("content") or "").strip()]
+        for row in empty:
+            print(f"[{key}] skipped {row.get('page_id')}: page body is empty; nothing to publish",
+                  file=sys.stderr)
+        if empty:
+            rows = [row for row in rows if str(row.get("content") or "").strip()]
         print(f"[{key}] {len(rows)} row(s) with publish={notion_posting.STATUS_FINISHED_UNPUBLISHED}")
         if not rows:
             continue

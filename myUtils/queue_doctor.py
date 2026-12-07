@@ -241,6 +241,49 @@ def plan_target_repairs(conn: sqlite3.Connection) -> list[dict]:
     return changes
 
 
+# ------------------------------------------------------- not-ready  campaigns
+
+_ZOMBIE_SQL = """
+SELECT t.id, t.job_id, t.account_ref, t.status, t.schedule_at, t.attempts,
+       c.id AS campaign_id, c.status AS campaign_status
+  FROM publish_job_targets t
+  JOIN campaign_posts cp ON ('campaign_post:' || cp.id) = t.file_ref
+  JOIN campaigns c ON c.id = cp.campaign_id
+ WHERE t.status IN ('pending','retrying')
+   AND c.status IN ('needs_review','cancelled','failed')
+   AND (t.lease_expires_at IS NULL OR julianday(t.lease_expires_at) <= julianday(?))
+"""
+
+
+def plan_zombie_repairs(conn: sqlite3.Connection, now: str) -> list[dict]:
+    """Targets the claim rule can never see, because their campaign is not ready.
+
+    They are not failures the worker can retry: ``jobs._claimable_clause``
+    excludes a post whose campaign is ``needs_review``/``cancelled``/``failed``,
+    so the row stays ``pending`` forever with no error and no monitor sees it.
+
+    Settled as ``needs_review`` with a stated reason rather than ``cancelled``:
+    cancelling the targets would cascade through the post projection and turn
+    hundreds of review campaigns into ``cancelled``, destroying the operator's
+    review queue. ``needs_review`` removes the zombie without that side effect.
+    """
+    changes: list[dict] = []
+    for row in conn.execute(_ZOMBIE_SQL, (now,)):
+        changes.append({
+            "kind": "campaign_not_ready",
+            "target_id": row["id"],
+            "job_id": row["job_id"],
+            "account_ref": row["account_ref"],
+            "campaign_id": row["campaign_id"],
+            "campaign_status": row["campaign_status"],
+            "from": row["status"],
+            "to": "needs_review",
+            "attempts": row["attempts"],
+            "schedule_at": row["schedule_at"],
+        })
+    return changes
+
+
 # -------------------------------------------------------------- job recound
 
 _JOB_SQL = """
@@ -348,11 +391,13 @@ def _journal_handle(journal_dir: Path):
 
 def apply_repairs(conn: sqlite3.Connection, *, journal_dir: Path, dry_run: bool) -> dict:
     target_changes = plan_target_repairs(conn)
+    zombie_changes = plan_zombie_repairs(conn, _now())
     post_changes = plan_post_repairs(conn)
     campaign_changes = plan_campaign_repairs(conn)
 
     path, handle = _journal_handle(journal_dir)
     applied = {"targets": 0, "jobs": 0, "posts": 0, "campaigns": 0}
+    zombies_applied = 0
     try:
         if not dry_run:
             conn.execute("BEGIN IMMEDIATE")
@@ -369,6 +414,22 @@ def apply_repairs(conn: sqlite3.Connection, *, journal_dir: Path, dry_run: bool)
                 (change["target_id"],),
             )
             applied["targets"] += cur.rowcount
+
+        for change in zombie_changes:
+            handle.write(json.dumps({"at": _now(), "action": "campaign_not_ready", **change}) + "\n")
+            if dry_run:
+                continue
+            cur = conn.execute(
+                "UPDATE publish_job_targets SET status='needs_review', "
+                "error_category='campaign_not_ready', last_error=?, next_attempt_at=NULL, "
+                "finished_at=?, lease_owner=NULL, lease_token=NULL, lease_expires_at=NULL "
+                "WHERE id=? AND status IN ('pending','retrying')",
+                (f"campaign {change['campaign_status']} cannot publish; target settled for "
+                 "review (re-prepare the campaign to publish again)", _now(), change["target_id"]),
+            )
+            zombies_applied += cur.rowcount
+            if cur.rowcount:
+                jobs._recount_job(conn, change["job_id"])
 
         # Settle jobs only after the targets moved: a job with no live target
         # left is one the queue can finish, and settling it is what stops the
@@ -445,6 +506,7 @@ def apply_repairs(conn: sqlite3.Connection, *, journal_dir: Path, dry_run: bool)
             "campaigns": len(campaign_changes),
         },
         "applied": applied,
+        "campaign_not_ready": {"planned": len(zombie_changes), "applied": zombies_applied},
         "dry_run": dry_run,
         "journal": str(path),
     }
@@ -481,6 +543,7 @@ def report(conn: sqlite3.Connection, now: str) -> dict:
             "posts": len(plan_post_repairs(conn)),
             "campaigns": len(plan_campaign_repairs(conn)),
         },
+        "campaign_not_ready": len(plan_zombie_repairs(conn, now)),
         "state_violations": states.summary(conn),
         "failure_guidance": failure_guidance(conn),
         "unclaimable_due": explain_unclaimable(conn, now),
@@ -496,7 +559,8 @@ def _print_human(payload: dict) -> None:
         print(f"  {label:<9} {rendered or '-'}")
     planned = payload["planned_repairs"]
     print(f"  planned   targets={planned['targets']} jobs={planned['jobs']} "
-          f"posts={planned['posts']} campaigns={planned['campaigns']}")
+          f"posts={planned['posts']} campaigns={planned['campaigns']} "
+          f"campaign_not_ready={payload.get('campaign_not_ready', 0)}")
     violations = payload.get("state_violations") or {}
     if violations and not violations.get("ok", True):
         print(f"  ILLEGAL   {violations['violations']} state violation(s) -- run --json for detail")
@@ -543,6 +607,7 @@ def main(argv: list[str] | None = None) -> int:
                 print(json.dumps(result, indent=2))
             else:
                 print(f"  applied   targets={result['applied']['targets']} "
+                      f"campaign_not_ready={result.get('campaign_not_ready', {}).get('applied', 0)} "
                       f"jobs={result['applied']['jobs']} "
                       f"posts={result['applied']['posts']} "
                       f"campaigns={result['applied']['campaigns']} "

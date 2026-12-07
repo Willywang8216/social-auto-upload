@@ -448,6 +448,8 @@ def update_campaign(
         if last_error is _UNSET
         else last_error
     )
+    if next_status == CAMPAIGN_NEEDS_REVIEW and not str(next_last_error or "").strip():
+        next_last_error = "needs review: no reason recorded by the caller"
     with _connect(db_path) as conn:
         conn.execute(
             """

@@ -438,6 +438,14 @@ def collect_problems(db: Path, repo: Path, inbox: Path, *, overdue_min: int = 45
         routing = _check_routing(conn)
         if routing:
             problems["language-routing"] = routing
+        # The canary alerts on the credential transition itself; adding its
+        # findings to `problems` would mail the same failure every 15 minutes.
+        try:
+            from myUtils import credential_health
+            credential_health.run_sweep(db)
+        except (sqlite3.Error, OSError, ValueError, TypeError) as exc:
+            problems.setdefault("ops-checks", []).append(
+                safe_text(f"credential check unavailable: {type(exc).__name__}: {exc}"))
     except (sqlite3.Error, OSError, ValueError) as exc:
         problems["database"] = [safe_text(f"publish health unavailable: {type(exc).__name__}: {exc}")]
     finally:

@@ -1222,6 +1222,9 @@ def defer_target_prerequisite(target_id: int, error: str, *, lease_token: str,
         text, _ = _merge_checkpoint(row["checkpoint_json"], {"prerequisites": progress,
             "readiness": {"ready": False, "phase": "blocked_intent" if stopped else stage,
                           "stage": stage, "reasonCode": str(category)[:64], "nextAttemptAt": due}})
+        if stopped:
+            terminal = "exhausted" if attempts >= maximum else "permanent"
+            error = f"prerequisite_{terminal}: {category} - {error}"[:1900]
         changed = _write_target_state(conn, row, TARGET_BLOCKED if stopped else TARGET_RETRYING,
             error=error, error_category="prerequisite_" + str(category), next_attempt_at=due,
             checkpoint_json=text, delivery_state=row["delivery_state"])

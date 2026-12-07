@@ -33,6 +33,14 @@ def sync_campaign_delivery(conn, campaign_id: int) -> None:
         status = "failed"
     else:
         status = "needs_review"
+    if status == "needs_review":
+        detail = "posts ended in mixed states: " + ", ".join(sorted(states))
+        conn.execute(
+            "UPDATE campaigns SET status=?, published_at=NULL, "
+            "last_error=COALESCE(NULLIF(TRIM(last_error), ''), ?) WHERE id=?",
+            (status, detail[:500], campaign_id),
+        )
+        return
     conn.execute("UPDATE campaigns SET status=?, published_at=NULL WHERE id=?", (status, campaign_id))
 
 

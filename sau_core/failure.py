@@ -87,6 +87,42 @@ GUIDANCE: dict[str, Guidance] = {
         "Provider rate or daily limit reached; it resets. Retry later without changing "
         "the target.",
     ),
+    "prerequisite_auth": Guidance(
+        "prerequisite_auth",
+        OPERATOR,
+        "The stored credential was rejected by the provider. Re-authorise it (or replace "
+        "the rclone config), then let the queue retry; do not retry the target first.",
+    ),
+    "prerequisite_transport": Guidance(
+        "prerequisite_transport",
+        SYSTEM,
+        "The media source could not be reached. It usually clears on its own; investigate "
+        "only if the same scope keeps failing for more than an hour.",
+    ),
+    "prerequisite_verification": Guidance(
+        "prerequisite_verification",
+        OPERATOR,
+        "The checksum evidence for this media is missing or disagrees. Re-verify the "
+        "artifact (scripts/verify_pipeline_integrity.py) before retrying.",
+    ),
+    "prerequisite_missing": Guidance(
+        "prerequisite_missing",
+        OPERATOR,
+        "The source file no longer exists. Restore it or re-prepare the campaign; retrying "
+        "cannot help.",
+    ),
+    "prerequisite_integrity": Guidance(
+        "prerequisite_integrity",
+        OPERATOR,
+        "The stored bytes do not match the approved checksum. Re-prepare the media; do not "
+        "publish the current artifact.",
+    ),
+    "prerequisite_quota": Guidance(
+        "prerequisite_quota",
+        SYSTEM,
+        "A provider or storage quota is reached. It resets on its own; a later retry is the "
+        "correct action.",
+    ),
 }
 
 

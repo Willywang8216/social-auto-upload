@@ -791,6 +791,16 @@ class PublishWorker:
     async def _run_maintenance_tick(self) -> None:
         """Background scan-and-refresh for stale OAuth accounts."""
         try:
+            from myUtils import credential_health
+            await asyncio.to_thread(credential_health.run_sweep, self._db_path)
+        except Exception as exc:  # noqa: BLE001 - a probe must never stop maintenance
+            _logger.warning(f"credential canary failed: {_scrub_secrets(str(exc))}")
+        try:
+            from myUtils import publish_slo
+            await asyncio.to_thread(publish_slo.check, self._db_path)
+        except Exception as exc:  # noqa: BLE001
+            _logger.warning(f"publish SLO check failed: {_scrub_secrets(str(exc))}")
+        try:
             from myUtils import publish_alert_outbox
             await asyncio.to_thread(publish_alert_outbox.flush_due, db_path=self._db_path)
         except Exception as exc:
@@ -1292,6 +1302,54 @@ class PublishWorker:
                     return
             await self._handle_failure(target, exc, log)
 
+    async def _guard_dependency_scope(self, target, scope: str, category: str,
+                                      exc: BaseException) -> bool:
+        """Stop a repeatedly failing dependency scope from burning every target.
+
+        Returns True when this target has been released as blocked and the caller
+        must stop handling it. The condition is one dependency (a credential, a
+        config, a source); without this, every target in the scope spends its own
+        eight-attempt budget before the queue gives up on it.
+        """
+        try:
+            from myUtils import dependency_guard
+            if dependency_guard.is_blocked(self._db_path, scope):
+                self._transition(
+                    target, jobs.mark_target_blocked,
+                    f"dependency scope is blocked after repeated {category} failures; "
+                    "no provider call was attempted",
+                    error_category="prerequisite_" + str(category)[:64])
+                return True
+            trip = dependency_guard.register_failure(
+                self._db_path, scope, str(category),
+                retryable=bool(getattr(exc, "retryable", True)))
+            if not trip.get("tripped"):
+                return False
+        except Exception as guard_exc:  # noqa: BLE001 - never break failure handling
+            _logger.warning(f"dependency guard unavailable: {guard_exc!r}")
+            return False
+        try:
+            await asyncio.to_thread(self._alert_dependency_scope, scope, category, trip)
+        except Exception as alert_exc:  # noqa: BLE001
+            _logger.warning(f"dependency scope alert failed: {alert_exc!r}")
+        self._transition(
+            target, jobs.mark_target_blocked,
+            f"dependency scope failed {trip.get('streak')} times ({category}); blocked for an "
+            "hour and no provider call was attempted",
+            error_category="prerequisite_" + str(category)[:64])
+        return True
+
+    def _alert_dependency_scope(self, scope: str, category: str, trip: dict) -> None:
+        from myUtils import ops_alerts
+        ops_alerts.send_ops_alert(
+            subject=f"[SAU] dependency scope blocked ({category}) - publishing paused for it",
+            body=(f"Scope: {scope}\nCategory: {category}\n"
+                  f"Consecutive failures: {trip.get('streak')}\n"
+                  f"Blocked until: {trip.get('blocked_until')}\n\n"
+                  "Targets in this scope are being released as blocked without a provider call. "
+                  "Fix the dependency (credential, configuration or media); the scope resumes "
+                  "automatically after the hold."))
+
     async def _handle_failure(self, target: jobs.Target, exc: BaseException, log,
                               *, allow_fallback: bool = True) -> None:
         message = _scrub_secrets(f"{type(exc).__name__}: {exc}")
@@ -1323,6 +1381,10 @@ class PublishWorker:
         if (safe_prerequisite or preview_only) and not delivery.has_unresolved_submission({"_delivery": checkpoint}):
             category = error_details.get("dependencyCategory", "transport") if safe_prerequisite else "browser_preparing"
             cached_wait = safe_prerequisite and error_details.get("cachedDependencyWait") is True
+            scope = error_details.get("dependencyScope") if isinstance(error_details, dict) else None
+            if safe_prerequisite and scope and await self._guard_dependency_scope(
+                    target, str(scope), category, exc):
+                return
             delay = max(1, getattr(exc, "retry_after_seconds", 120), _retry_after_seconds(exc))
             attempts = (checkpoint.get("prerequisites") or {}).get("attempts", 0)
             if not cached_wait and type(attempts) is int and attempts >= 0:
