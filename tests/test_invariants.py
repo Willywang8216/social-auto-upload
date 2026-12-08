@@ -12,8 +12,9 @@ Known gaps are listed in the module docstring of ``decision log`` below and in
 ``docs/architecture/wp1-terminal-and-outcome.md``.
 
 Known gaps (deliberately not faked here):
-  * queue horizon <= 14 days (LAYOUT#4) — admission control is not implemented
-    yet (WP7). No test can pass until it is.
+  * queue horizon <= 14 days (LAYOUT#4) — the decision is implemented and pinned
+    in ``tests/test_admission_gate.py``; the *claim SQL* still does not filter on
+    it, so a row written before the gate existed stays claimable (WP7 wiring).
   * campaign -> target projection (LAYOUT#3) — needs a reconciler (WP7).
   * duplicate-post guard is fail-open on a query error (WP-A16 / WP2 follow-up);
     exercising it needs a broken connection fixture the worker owns.

@@ -25,10 +25,12 @@ constants -- never from a second literal list.
 """
 from __future__ import annotations
 
+from datetime import datetime, timedelta, timezone
+
 __all__ = [
     "CLAIMABLE_TARGET_STATES", "SUBMISSION_TARGET_STATES", "POLL_TARGET_STATE",
-    "LIVE_JOB_STATES", "BLOCKED_CAMPAIGN_STATES",
-    "sql_in", "claimable_clause",
+    "LIVE_JOB_STATES", "BLOCKED_CAMPAIGN_STATES", "QUEUE_HORIZON_DAYS",
+    "sql_in", "claimable_clause", "within_horizon", "as_utc",
 ]
 
 #: Statuses a worker may claim. ``awaiting_delivery`` is a receipt poll.
@@ -45,6 +47,41 @@ LIVE_JOB_STATES = ("pending", "running", "awaiting_delivery")
 
 #: Campaigns whose media is not ready to dispatch.
 BLOCKED_CAMPAIGN_STATES = ("preparing", "needs_review", "draft")
+
+#: How far ahead a target may be scheduled.
+#:
+#: A target scheduled months out has to outlive the Drive refresh token that
+#: fetched its media, the bytes themselves, the OAuth grant, and the platform
+#: rules it was validated against. Production had 2,378 pending targets more
+#: than 14 days out and a 256-day horizon; the five-day outage on 2026-12-03 was
+#: the extreme case of the same rule (SAU-LAYOUT invariant #4).
+QUEUE_HORIZON_DAYS = 14
+
+
+def as_utc(value):
+    """Parse an ISO timestamp or datetime into an aware UTC datetime."""
+    if value is None:
+        raise ValueError("timestamp is required")
+    if isinstance(value, datetime):
+        moment = value
+    else:
+        moment = datetime.fromisoformat(str(value).strip().replace("Z", "+00:00"))
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    return moment.astimezone(timezone.utc)
+
+
+def within_horizon(schedule_at, now, *, days: int = QUEUE_HORIZON_DAYS) -> bool:
+    """True when ``schedule_at`` is inside the queue horizon measured from ``now``.
+
+    Only the future edge is bounded: a schedule slightly in the past is a normal
+    race (the operator queued it and the worker picked it up late), and the claim
+    clause already handles due-ness. A schedule that is *far* past is a separate
+    question, answered by the caller.
+    """
+    if schedule_at is None:
+        return False
+    return as_utc(schedule_at) - as_utc(now) <= timedelta(days=days)
 
 
 def sql_in(values) -> str:
