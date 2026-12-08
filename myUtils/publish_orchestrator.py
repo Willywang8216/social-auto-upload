@@ -24,6 +24,7 @@ from __future__ import annotations
 import logging
 import os
 import sqlite3
+import threading
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone, tzinfo
@@ -44,6 +45,25 @@ from myUtils import destination_pacing
 from myUtils.account_identity import canonical_account_keys, external_account_identity, structured_account_id
 
 _logger = logging.getLogger(__name__)
+
+#: Duplicate-queue checks that could not run. The fail-open answer ("not queued")
+#: is a deliberate legacy compromise; staying silent about it is not, because a
+#: blind duplicate check is exactly how the same content gets posted twice
+#: (SAU-LAYOUT invariant #6: a gate must never fail silently).
+_DEGRADED_LOCK = threading.Lock()
+_DEGRADED_CHECKS = 0
+
+
+def _note_degraded_check() -> None:
+    global _DEGRADED_CHECKS
+    with _DEGRADED_LOCK:
+        _DEGRADED_CHECKS += 1
+
+
+def degraded_duplicate_checks() -> int:
+    """How many duplicate-queue checks answered 'not queued' without looking."""
+    with _DEGRADED_LOCK:
+        return _DEGRADED_CHECKS
 from myUtils import profiles as profile_registry
 from myUtils.sqlite_utils import connect as _db_connection
 
@@ -167,9 +187,28 @@ def _already_queued_for_media(
     except (sqlite3.Error, FileNotFoundError):
         # Standalone legacy lookups are fail-soft; normal finalizers first require
         # a trustworthy booking snapshot, which fails closed on missing schema.
+        # The counter makes the blindness observable: scrape it, alert on growth.
+        _note_degraded_check()
         _logger.warning("duplicate-queue check unavailable for account=%s media_group=%s",
                         account_id, media_group_id, exc_info=True)
         return False
+
+
+def _already_queued_for_media_strict(
+    account_id: int, media_group_id: int, *, db_path: Path,
+    account_keys: dict[str, str] | None = None, _other_rows_only: bool = False,
+) -> bool:
+    """Same answer, but an unreadable database raises instead of meaning "no".
+
+    New call sites should use this: "I could not check" and "it is not queued"
+    are different facts, and only the caller knows whether it can proceed.
+    """
+    if not Path(db_path).exists():
+        raise FileNotFoundError(os.fspath(db_path))
+    return _already_queued_for_media(
+        account_id, media_group_id, db_path=db_path,
+        account_keys=account_keys, _other_rows_only=_other_rows_only,
+    )
 
 
 @dataclass(slots=True)
