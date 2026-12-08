@@ -125,7 +125,11 @@ fi
 # The two interpreters are independent; run them together so one cron tick fits
 # the budget. Each container is capped at 6 GB, checked against real headroom.
 available_mb="$(awk '/MemAvailable:/{print int($2/1024)}' /proc/meminfo)"
-if (( available_mb < 12000 )); then
+# Two 6 GB interpreters plus the running app exceed this host once the page
+# cache is counted; running them together drove the box into swap and turned
+# a 22-minute suite into a 3-hour one (2026-12-08). Sequentially is slower on
+# paper and far faster in practice.
+if (( available_mb < 18000 )); then
   log "only ${available_mb} MB available; gating the interpreters sequentially"
   for component in backend-3.12 backend-3.13; do
     [[ -f "$OUT/$component.json" ]] && continue
