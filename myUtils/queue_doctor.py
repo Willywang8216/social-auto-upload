@@ -38,8 +38,8 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-from myUtils import campaign_delivery, jobs
-from sau_core import failure, states
+from myUtils import backlog_doctor, campaign_delivery, jobs
+from sau_core import contract, failure, states
 
 DB_PATH = Path(__file__).resolve().parent.parent / "db" / "database.db"
 JOURNAL_DIR = Path(__file__).resolve().parent.parent / "logs" / "queue-doctor"
@@ -340,6 +340,21 @@ def failure_guidance(conn: sqlite3.Connection) -> list[dict]:
 
 # -------------------------------------------------------- unclaimable  report
 
+def settle_backlog(conn: sqlite3.Connection, *, now: str, dry_run: bool = True) -> dict:
+    """Settle queued targets that can never publish as they stand (LAYOUT#3/#4).
+
+    Wraps ``backlog_doctor`` so the reconciler has one entry point rather than a
+    second script, and so ``--dry-run`` shows the same numbers the apply would
+    write. Returns the plan, and the applied counts when ``dry_run`` is false.
+    """
+    moment = contract.as_utc(now)
+    plan = backlog_doctor.plan(conn, now=moment)
+    payload = {"dry_run": dry_run, "planned": dict(plan.counts), "applied": None}
+    if not dry_run:
+        payload["applied"] = backlog_doctor.apply(conn, plan, now=moment)
+    return payload
+
+
 def explain_unclaimable(conn: sqlite3.Connection, now: str) -> list[dict]:
     """Why a due target cannot or should not be claimed right now."""
     rows = conn.execute(
@@ -586,6 +601,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--dry-run", action="store_true", help="with --apply, show the plan only")
     parser.add_argument("--json", action="store_true", help="print JSON")
     parser.add_argument("--journal-dir", type=Path, default=JOURNAL_DIR)
+    parser.add_argument("--settle-backlog", action="store_true",
+                        help="settle targets past the queue horizon (with --apply writes them)")
     args = parser.parse_args(argv)
 
     if not args.db.exists():
@@ -601,6 +618,12 @@ def main(argv: list[str] | None = None) -> int:
             print(json.dumps(payload, indent=2, ensure_ascii=False))
         else:
             _print_human(payload)
+        if args.settle_backlog:
+            backlog = settle_backlog(conn, now=now, dry_run=(args.dry_run or not args.apply))
+            if args.json:
+                print(json.dumps({"backlog": backlog}, indent=2, ensure_ascii=False))
+            else:
+                print(f"  backlog   planned={backlog['planned']} applied={backlog['applied']}")
         if args.apply:
             result = apply_repairs(conn, journal_dir=args.journal_dir, dry_run=args.dry_run)
             if args.json:
