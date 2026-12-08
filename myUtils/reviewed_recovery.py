@@ -11,8 +11,11 @@ from myUtils import delivery, media_compliance, media_integrity
 
 # Configuration, permission, content-policy and ambiguous delivery blocks are not
 # resolved by making compliant media. Only maintained no-post prerequisite holds.
+# auth is recorded before any provider create, and the submission-evidence guard
+# below is what prevents releasing an attempted delivery. A quota hold keeps its
+# dedicated restored-wait proof, so it is deliberately not in this set.
 RESOLVABLE_CATEGORIES = {"integrity", "verification", "transport", "timeout", "missing",
-                         "capacity", "cooldown", "interrupted"}
+                         "capacity", "cooldown", "interrupted", "auth"}
 
 
 def assert_prerequisite(row, payload: str) -> None:

@@ -90,7 +90,7 @@ def rows(path):
         return [dict(row) for row in conn.execute("SELECT * FROM publish_job_targets ORDER BY id")]
 
 
-@pytest.mark.parametrize("category", ["integrity", "verification"])
+@pytest.mark.parametrize("category", ["integrity", "verification", "auth"])
 def test_complete_reviewed_group_preserves_exact_selected_content_and_all_budgets(database, clips, tmp_path, category):
     path, ids, native = database
     if category != "integrity":
