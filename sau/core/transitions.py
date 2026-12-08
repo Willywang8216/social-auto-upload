@@ -29,6 +29,7 @@ TERMINAL: frozenset[str] = frozenset({"delivered", "failed", "cancelled"})
 TRANSITIONS: dict[tuple[str, str], str] = {
     ("admitted", "scheduled"): "admission_passed",
     ("admitted", "blocked"): "admission_refused",
+    ("admitted", "cancelled"): "operator_cancelled",
     ("scheduled", "claimed"): "lease_acquired",
     ("scheduled", "cancelled"): "operator_cancelled",
     ("scheduled", "needs_review"): "due_unclaimable",
@@ -41,6 +42,7 @@ TRANSITIONS: dict[tuple[str, str], str] = {
     ("submitted", "failed"): "definitive_failure",
     ("submitted", "needs_review"): "receipt_uncertain",
     ("blocked", "scheduled"): "operator_released",
+    ("blocked", "cancelled"): "operator_cancelled",
     ("needs_review", "delivered"): "operator_confirmed_delivery",
     ("needs_review", "failed"): "operator_confirmed_non_delivery",
     ("needs_review", "cancelled"): "operator_abandoned",
@@ -72,10 +74,13 @@ def check(
         raise TransitionRefused(
             "submission evidence exists: only delivered or needs_review are legal"
         )
-    if to_state == "failed" and failure_kind is not None and not is_definitive_non_delivery(failure_kind):
-        raise TransitionRefused(
-            f"failure kind {failure_kind!r} does not prove non-delivery"
-        )
+    if to_state == "failed":
+        if failure_kind is None:
+            raise TransitionRefused("failed requires an explicit failure kind")
+        if not is_definitive_non_delivery(failure_kind):
+            raise TransitionRefused(
+                f"failure kind {failure_kind!r} does not prove non-delivery"
+            )
 
 
 def can(from_state: str, to_state: str, **kwargs) -> bool:

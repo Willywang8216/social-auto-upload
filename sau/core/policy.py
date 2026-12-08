@@ -23,7 +23,7 @@ _SFW_EDGE = re.compile(r"^sfw(?:[\s_\-.]|$)|(?:^|[\s_\-])sfw$", re.IGNORECASE)
 
 #: A standalone ``nsfw`` token anywhere beats ``sfw``: contradictory names are
 #: read strictly.
-_NSFW_TOKEN = re.compile(r"(?:^|[\s_\-])nsfw(?:$|[\s_\-])", re.IGNORECASE)
+_NSFW_TOKEN = re.compile(r"nsfw", re.IGNORECASE)
 
 #: Decorations this pipeline appends after the operator's tag.
 _DERIVATIVE = re.compile(
@@ -31,7 +31,6 @@ _DERIVATIVE = re.compile(
     r"[-_](?:watermarked|watermark)(?:_(?:video|image))?"
     r"|_part\d+(?:of\d+)?"
     r"|_sfw_pub"
-    r"|_nsfw_pub"
     r"|_pub"
     r"|_tg"
     r")+$",
@@ -66,11 +65,19 @@ def rating(names: Sequence[str] | Iterable[str]) -> str:
     return SFW if all(is_sfw(name) for name in values) else NSFW
 
 
+#: Platforms that are allowed to carry nudity. Everything else is treated as
+#: restricted, so a new or misspelled platform name fails closed instead of
+#: silently becoming an adult destination.
+UNRESTRICTED_PLATFORMS: frozenset[str] = frozenset(
+    {"telegram", "bluesky", "twitter", "nw_sw_blog"}
+)
+
+
 def may_send(rating_value: str, platform: str) -> bool:
-    """Only an explicit ``sfw`` rating may reach a restricted platform."""
+    """Only an explicit ``sfw`` rating may reach a platform outside the allowlist."""
     if str(rating_value).strip().lower() == SFW:
         return True
-    return str(platform or "").strip().lower() not in RESTRICTED_PLATFORMS
+    return str(platform or "").strip().lower() in UNRESTRICTED_PLATFORMS
 
 
 def language_matches(content_language: str | None, audience_language: str | None) -> bool:

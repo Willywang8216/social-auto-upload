@@ -74,3 +74,20 @@ if __name__ == "__main__":
         if name.startswith("test_") and callable(fn):
             fn()
     print("policy tests ok")
+
+def test_nsfw_anywhere_in_the_name_wins():
+    assert policy.rating(["sfw.nsfw.mp4"]) == policy.NSFW
+    assert policy.rating(["sfw_nsfwclip.mp4"]) == policy.NSFW
+    assert policy.rating(["clip__nsfw_pub.mp4"]) == policy.NSFW
+    assert policy.rating(["sfw_clip_nsfw_pub.mp4"]) == policy.NSFW
+
+
+def test_an_unknown_platform_is_treated_as_restricted():
+    for platform in ("ig", "fb", "youtube_shorts", "instagram_reels", "meta", ""):
+        assert policy.may_send(policy.rating(["clip__nsfw.mp4"]), platform) is False
+        assert policy.may_send(policy.rating(["sfw_clip.mp4"]), platform) is True
+
+
+def test_the_adult_allowlist_is_explicit():
+    assert policy.UNRESTRICTED_PLATFORMS == {"telegram", "bluesky", "twitter", "nw_sw_blog"}
+    assert policy.RESTRICTED_PLATFORMS.isdisjoint(policy.UNRESTRICTED_PLATFORMS)

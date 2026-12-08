@@ -73,3 +73,12 @@ if __name__ == "__main__":
         if name.startswith("test_") and callable(fn):
             fn()
     print("transition tests ok")
+
+def test_failed_without_a_kind_is_refused():
+    with pytest.raises(t.TransitionRefused):
+        t.check("claimed", "failed")
+
+
+def test_an_operator_can_cancel_a_blocked_row():
+    t.check("blocked", "cancelled")
+    t.check("admitted", "cancelled")
