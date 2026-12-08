@@ -11,7 +11,8 @@ CREATE TABLE IF NOT EXISTS account (
 );
 
 CREATE TABLE IF NOT EXISTS media_object (
-  sha256        TEXT PRIMARY KEY CHECK (length(sha256) = 64),
+  sha256        TEXT PRIMARY KEY
+                CHECK (length(sha256) = 64 AND sha256 GLOB '[0-9a-f]*'),
   size_bytes    INTEGER NOT NULL CHECK (size_bytes > 0),
   mime          TEXT NOT NULL,
   storage_key   TEXT NOT NULL,
@@ -59,7 +60,9 @@ CREATE TABLE IF NOT EXISTS publication (
   lease_owner   TEXT,
   lease_token   TEXT,
   lease_until   TEXT,
-  failure_kind  TEXT,
+  failure_kind  TEXT CHECK (failure_kind IN
+                 ('auth','config','quota','rate','missing','integrity',
+                  'identity','policy','transport','unknown')),
   failure_detail TEXT,
   receipt_json  TEXT,
   created_at    TEXT NOT NULL,
@@ -76,7 +79,9 @@ CREATE TABLE IF NOT EXISTS attempt (
   started_at     TEXT NOT NULL,
   finished_at    TEXT,
   outcome        TEXT,
-  failure_kind   TEXT,
+  failure_kind   TEXT CHECK (failure_kind IN
+                  ('auth','config','quota','rate','missing','integrity',
+                   'identity','policy','transport','unknown')),
   detail         TEXT,
   submission_id  TEXT,
   receipt_json   TEXT
@@ -91,7 +96,7 @@ CREATE TABLE IF NOT EXISTS credential (
   expires_at     TEXT,
   scopes         TEXT,
   status         TEXT NOT NULL DEFAULT 'unknown'
-                 CHECK (status IN ('ok','expiring','invalid','unverified')),
+                 CHECK (status IN ('ok','expiring','invalid','unverified','unknown')),
   last_ok_at     TEXT,
   last_error     TEXT,
   UNIQUE (provider, principal)
@@ -151,3 +156,28 @@ WHEN NEW.state <> OLD.state
 BEGIN
   SELECT RAISE(ABORT, 'illegal publication transition');
 END;
+
+-- A publication must be created through admission, never already finished.
+CREATE TRIGGER IF NOT EXISTS publication_insert_guard
+BEFORE INSERT ON publication
+WHEN NEW.state IN ('delivered', 'failed', 'blocked', 'cancelled')
+BEGIN
+  SELECT RAISE(ABORT, 'publication must enter through admitted');
+END;
+
+-- Belt and braces for the ban rule: the DB refuses to claim nudity for a
+-- platform that forbids it, whatever the Python caller believes.
+CREATE TRIGGER IF NOT EXISTS publication_nsfw_claim_guard
+BEFORE UPDATE OF state ON publication
+WHEN NEW.state = 'claimed'
+     AND (SELECT rating FROM content WHERE id = NEW.content_id) = 'nsfw'
+     AND lower((SELECT platform FROM destination WHERE id = NEW.destination_id))
+         IN ('instagram','facebook','threads','youtube','tiktok')
+BEGIN
+  SELECT RAISE(ABORT, 'nsfw cannot be claimed for a restricted platform');
+END;
+
+-- One open incident per scope and kind: this is what "one alert per incident"
+-- means at the storage layer.
+CREATE UNIQUE INDEX IF NOT EXISTS incident_open_unique
+  ON incident(scope, kind) WHERE closed_at IS NULL;
