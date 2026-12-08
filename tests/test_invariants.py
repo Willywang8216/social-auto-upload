@@ -13,8 +13,10 @@ Known gaps are listed in the module docstring of ``decision log`` below and in
 
 Known gaps (deliberately not faked here):
   * queue horizon <= 14 days (LAYOUT#4) — the decision is implemented and pinned
-    in ``tests/test_admission_gate.py``; the *claim SQL* still does not filter on
-    it, so a row written before the gate existed stays claimable (WP7 wiring).
+    in ``tests/test_admission_gate.py``, and rows already queued are settled by
+    ``backlog_doctor``. The claim clause deliberately does *not* filter on the
+    horizon: a target beyond it is simply not due yet. The remaining gap is that
+    production has not run the doctor.
   * campaign -> target projection (LAYOUT#3) — needs a reconciler (WP7).
   * duplicate-post guard is fail-open on a query error (WP-A16 / WP2 follow-up);
     exercising it needs a broken connection fixture the worker owns.
