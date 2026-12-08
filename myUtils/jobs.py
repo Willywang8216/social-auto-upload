@@ -42,6 +42,7 @@ from typing import Any, Callable, Iterable, Iterator, Sequence
 
 from myUtils.account_identity import canonical_account_key, canonical_account_keys
 from myUtils.secret_redaction import is_secret_key
+from myUtils.terminal import TERMINAL_FAILURE_STATES, require_failure_reason
 from utils.conf_defaults import BASE_DIR, default_db_path
 
 DB_PATH = default_db_path()
@@ -1078,6 +1079,11 @@ def _write_target_state(
     # would block them (that is why migration 0030 was reverted).
     if status not in TARGET_STATES:
         raise ValueError(f"refusing to write unknown target status: {status!r}")
+    if status in TERMINAL_FAILURE_STATES:
+        # LAYOUT#2: a review state without a reason is a row nobody can act on.
+        error, error_category = require_failure_reason(
+            status, error=error, error_category=error_category
+        )
     cursor = conn.execute(
         """
         UPDATE publish_job_targets

@@ -39,6 +39,9 @@ MAX_SUBJECT_LENGTH = 256
 MAX_BODY_LENGTH = 16_384
 MAX_FLUSH_LIMIT = 100
 LEASE_SECONDS = 900
+#: After this many delivery attempts an alert is parked as `dead` instead of
+#: retrying forever. Must stay in sync with migration 0032.
+MAX_DELIVERY_ATTEMPTS = 8
 BASE_BACKOFF_SECONDS = 60
 MAX_BACKOFF_SECONDS = 6 * 60 * 60
 
@@ -278,6 +281,19 @@ def _finish(db_path: Path, claim: _Claim, delivered: bool, error: str | None,
                 WHERE id = ? AND state = 'sending' AND lease_token = ?
                 """,
                 (_timestamp(at), claim.id, claim.token),
+            )
+        elif claim.attempts >= MAX_DELIVERY_ATTEMPTS:
+            # Park the alert instead of retrying until the heat death of the
+            # universe: `dead` is queryable and alertable, an endless `pending`
+            # row is not. last_error is constrained by the 0032 CHECK.
+            cursor = conn.execute(
+                """
+                UPDATE publish_alert_outbox
+                SET state = 'dead', lease_token = NULL, lease_expires_at = NULL,
+                    last_error = 'attempts_exhausted'
+                WHERE id = ? AND state = 'sending' AND lease_token = ?
+                """,
+                (claim.id, claim.token),
             )
         else:
             cursor = conn.execute(
