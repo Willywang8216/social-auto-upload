@@ -61,14 +61,17 @@ def invariants(
         row moved, because that is when the clock on "nobody touched this"
         started.
     ``lease_overdue``
-        a ``claimed`` publication whose lease is in the past, or which carries no
-        lease at all: the worker that held it is gone, or never wrote one.
+        a ``claimed`` or ``submitting`` publication whose lease is in the past, or
+        which carries no lease at all: the worker that held it is gone, or never
+        wrote one. A stuck ``submitting`` row is the dangerous one: the provider
+        may already hold the post, so it is reported here until the reaper parks
+        it in ``needs_review``.
     ``nsfw_on_restricted_platform``
         a publication whose content is rated ``nsfw`` aimed at a platform that
         forbids it. This is the ban rule; it must never be true, in any state,
         including a terminal one.
     """
-    current = now or db.now_iso()
+    current = db.normalise_iso(now or db.now_iso())
     current_dt = db.parse_iso(current)
     stale_before = db.shift_iso(current, -STALE_SECONDS)
     found: list[dict[str, Any]] = []
@@ -94,8 +97,8 @@ def invariants(
         )
 
     for row in conn.execute(
-        "SELECT id, lease_owner, lease_until FROM publication"
-        " WHERE state = 'claimed'"
+        "SELECT id, state, lease_owner, lease_until FROM publication"
+        " WHERE state IN ('claimed', 'submitting')"
         "   AND (lease_until IS NULL OR lease_until < ?)"
         " ORDER BY id",
         (current,),
@@ -104,7 +107,7 @@ def invariants(
             {
                 "kind": "lease_overdue",
                 "publication_id": row["id"],
-                "state": "claimed",
+                "state": row["state"],
                 "lease_owner": row["lease_owner"],
                 "lease_until": row["lease_until"],
             }

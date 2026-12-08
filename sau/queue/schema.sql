@@ -53,7 +53,7 @@ CREATE TABLE IF NOT EXISTS publication (
   content_id    INTEGER NOT NULL REFERENCES content(id),
   destination_id INTEGER NOT NULL REFERENCES destination(id),
   state         TEXT NOT NULL DEFAULT 'admitted'
-                CHECK (state IN ('admitted','scheduled','claimed','submitted',
+                CHECK (state IN ('admitted','scheduled','claimed','submitting','submitted',
                                  'delivered','failed','blocked','cancelled','needs_review')),
   due_at        TEXT NOT NULL,
   attempts      INTEGER NOT NULL DEFAULT 0,
@@ -146,8 +146,10 @@ WHEN NEW.state <> OLD.state
      AND (OLD.state, NEW.state) NOT IN (
        ('admitted','scheduled'), ('admitted','blocked'),
        ('scheduled','claimed'), ('scheduled','cancelled'), ('scheduled','needs_review'),
-       ('claimed','submitted'), ('claimed','failed'), ('claimed','needs_review'),
+       ('claimed','submitting'), ('claimed','failed'), ('claimed','needs_review'),
        ('claimed','blocked'), ('claimed','scheduled'),
+       ('submitting','submitted'), ('submitting','failed'),
+       ('submitting','needs_review'), ('submitting','cancelled'),
        ('submitted','delivered'), ('submitted','failed'), ('submitted','needs_review'),
        ('blocked','scheduled'),
        ('needs_review','delivered'), ('needs_review','failed'),

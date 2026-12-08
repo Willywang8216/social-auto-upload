@@ -3,6 +3,14 @@
 ``TRANSITIONS`` is the whole state machine. A transition that is not listed is
 refused; a terminal state has no outgoing edges; and a state carrying provider
 submission evidence can only go to ``needs_review`` or ``delivered``.
+
+``claimed`` and ``submitting`` are different promises. A worker that is
+``claimed`` has not touched the provider yet, so the row may safely go back to
+``scheduled``. A worker that is ``submitting`` has committed the decision to
+call the provider and may already have been accepted, so the row may only go
+to ``submitted``, ``needs_review`` (outcome unknown) or, for an operator who has
+checked externally, ``cancelled``. That is the whole duplicate-delivery fence,
+and it only holds if the worker moves to ``submitting`` *before* the call.
 """
 from __future__ import annotations
 
@@ -11,12 +19,12 @@ from typing import Literal
 from .failure import FailureKind, is_definitive_non_delivery
 
 State = Literal[
-    "admitted", "scheduled", "claimed", "submitted",
+    "admitted", "scheduled", "claimed", "submitting", "submitted",
     "delivered", "failed", "blocked", "cancelled", "needs_review",
 ]
 
 STATES: frozenset[str] = frozenset(
-    {"admitted", "scheduled", "claimed", "submitted",
+    {"admitted", "scheduled", "claimed", "submitting", "submitted",
      "delivered", "failed", "blocked", "cancelled", "needs_review"}
 )
 
@@ -33,11 +41,15 @@ TRANSITIONS: dict[tuple[str, str], str] = {
     ("scheduled", "claimed"): "lease_acquired",
     ("scheduled", "cancelled"): "operator_cancelled",
     ("scheduled", "needs_review"): "due_unclaimable",
-    ("claimed", "submitted"): "provider_accepted",
+    ("claimed", "submitting"): "provider_call_started",
     ("claimed", "failed"): "definitive_failure",
     ("claimed", "needs_review"): "submission_uncertain",
     ("claimed", "blocked"): "policy_refused",
     ("claimed", "scheduled"): "lease_expired",
+    ("submitting", "submitted"): "provider_accepted",
+    ("submitting", "failed"): "definitive_failure",
+    ("submitting", "needs_review"): "submission_uncertain",
+    ("submitting", "cancelled"): "operator_cancelled",
     ("submitted", "delivered"): "receipt_confirmed",
     ("submitted", "failed"): "definitive_failure",
     ("submitted", "needs_review"): "receipt_uncertain",

@@ -171,11 +171,18 @@ def test_the_fence_rejects_a_wrong_token():
         won = claim.claim_next(conn, owner="worker-a")
         token = won[0]["lease_token"]
 
+        # until the worker commits provider_call_started the row is not submittable
         with pytest.raises(transitions.TransitionRefused):
-            write.transition(conn, publication_id, "submitted", token="not-the-token")
+            write.transition(conn, publication_id, "submitted", token=token)
         with pytest.raises(transitions.TransitionRefused):
-            write.transition(conn, publication_id, "submitted")
+            write.transition(conn, publication_id, "submitting", token="not-the-token")
+        with pytest.raises(transitions.TransitionRefused):
+            write.transition(conn, publication_id, "submitting")
         assert _row(conn, publication_id)["state"] == "claimed"
+
+        started = write.transition(conn, publication_id, "submitting", token=token)
+        assert started["state"] == "submitting"
+        assert started["lease_token"] == token
 
         moved = write.transition(
             conn,
@@ -186,19 +193,25 @@ def test_the_fence_rejects_a_wrong_token():
             has_submission_evidence=True,
         )
         assert moved["state"] == "submitted"
-        assert moved["lease_owner"] is None
-        assert moved["lease_token"] is None
-        assert moved["lease_until"] is None
+        assert moved["lease_token"] == token
         assert moved["receipt_json"] == '{"id": "provider-1"}'
 
-        # the token died with the lease: it cannot drive the next move
+        # the provider accepted it: no retry, and no delivery without the token
         with pytest.raises(transitions.TransitionRefused):
-            write.transition(conn, publication_id, "delivered", token=token)
+            write.transition(
+                conn, publication_id, "failed", token=token, failure_kind="transport"
+            )
+        with pytest.raises(transitions.TransitionRefused):
+            write.transition(conn, publication_id, "delivered")
 
-        delivered = write.transition(conn, publication_id, "delivered")
+        delivered = write.transition(conn, publication_id, "delivered", token=token)
         assert delivered["state"] == "delivered"
+        assert delivered["lease_owner"] is None
+        assert delivered["lease_token"] is None
+        assert delivered["lease_until"] is None
         assert _actions(conn, publication_id) == [
             "lease_acquired",
+            "provider_call_started",
             "provider_accepted",
             "receipt_confirmed",
         ]

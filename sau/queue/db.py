@@ -5,9 +5,17 @@ The queue is one SQLite file in WAL mode: many readers, a single writer, and a
 instead of raising. ``isolation_level=None`` puts the driver in autocommit mode
 so :func:`transaction` owns every explicit ``BEGIN IMMEDIATE`` itself.
 
+``IMMEDIATE`` is not a detail. A deferred transaction that reads and then writes
+upgrades its snapshot at the first write, and in WAL that upgrade fails with
+SQLITE_BUSY_SNAPSHOT if any other connection committed in between: a worker that
+had already been accepted by a provider would lose the ability to record it.
+Taking the write lock at BEGIN makes the read-then-write block atomic instead.
+
 Timestamps are naive UTC ISO-8601 strings with second precision. They are fixed
 width, so ``<`` and ``<=`` comparisons in SQL sort correctly and a lease can be
-compared without parsing it in Python.
+compared without parsing it in Python. :func:`normalise_iso` is the only way a
+caller-supplied instant may enter the database: ``Z``, ``+00:00`` and fractional
+seconds all collapse to that one format.
 """
 from __future__ import annotations
 
@@ -72,6 +80,17 @@ def parse_iso(value: str | dt.datetime) -> dt.datetime:
     return moment
 
 
+def normalise_iso(value: str | dt.datetime) -> str:
+    """Parse anything timestamp-shaped and re-emit it in the stored format.
+
+    Callers hand in ``Z``, ``+00:00`` or fractional seconds; the database stores
+    fixed-width naive UTC seconds. A raw caller string must never reach a
+    comparison or an ``updated_at`` column, because ``2026-12-08T09:00:00Z`` sorts
+    after ``2026-12-08T09:03:00`` as text.
+    """
+    return format_iso(parse_iso(value))
+
+
 def shift_iso(value: str | dt.datetime, seconds: float) -> str:
     """``value`` moved by ``seconds`` (negative allowed), as ISO seconds."""
     return format_iso(parse_iso(value) + dt.timedelta(seconds=seconds))
@@ -84,7 +103,9 @@ def transaction(conn: sqlite3.Connection) -> Iterator[sqlite3.Connection]:
     A nested call joins the transaction already open on ``conn``: the outermost
     owner commits or rolls back, so one helper may call another. ``IMMEDIATE``
     takes the write lock up front, which is what makes a read-then-write block
-    (load the row, check the state machine, update) safe against a second worker.
+    (load the row, check the state machine, update) safe against a second worker;
+    a deferred begin would upgrade its snapshot at the ``UPDATE`` and could fail
+    with SQLITE_BUSY_SNAPSHOT after the provider had already accepted the post.
     """
     if conn.in_transaction:
         yield conn
