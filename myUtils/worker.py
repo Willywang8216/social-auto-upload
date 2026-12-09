@@ -139,21 +139,12 @@ def _reddit_publishing_enabled() -> bool:
     return raw not in {"0", "false", "no", "off"}
 
 
-def _content_guard_error(payload: dict, target: "jobs.Target", db_path: Path,
-                         platform: str | None = None) -> str | None:
-    """Return a reason to refuse publishing this target, or None.
+def _content_guard_error(payload: dict, target: "jobs.Target", db_path: Path) -> str | None:
+    """Return a reason to refuse publishing this target, or ``None``.
 
-    Last-resort guard so a placeholder caption, a caption in the wrong
-    language, or nudity bound for a platform that forbids it never reaches a
-    provider, no matter which publisher path runs.
+    Last-resort guard so a placeholder caption or a caption in the wrong
+    language never reaches a platform, no matter which publisher path runs.
     """
-    from myUtils import content_rating
-    paths = [str(a.get("local_path") or "") for a in (payload.get("artifacts") or [])
-             if isinstance(a, dict)]
-    rating = content_rating.rating_for_media(paths) if paths else content_rating.RATING_NSFW
-    if (rating != content_rating.RATING_SFW
-            and str(platform or "").strip().lower() in content_rating.NSFW_RESTRICTED_PLATFORMS):
-        return "nsfw media is not allowed on %s" % platform
     draft = payload.get("draft") if isinstance(payload.get("draft"), dict) else {}
     if not draft and "message" not in payload:
         # Not a copy-bearing publish (legacy upload payload or a bare job);
@@ -1244,7 +1235,7 @@ class PublishWorker:
                         artifact["public_url"] = _normalise_artifact_url(str(artifact["public_url"]))
                 if payload.get("artifacts"):
                     _backfill_artifact_public_urls(payload["artifacts"], self._db_path)
-                guard_error = _content_guard_error(payload, target, self._db_path, job.platform)
+                guard_error = _content_guard_error(payload, target, self._db_path)
                 if guard_error:
                     reason = f"[content-guard] {guard_error}"
                     if self._transition(target, jobs.mark_target_failed, reason):

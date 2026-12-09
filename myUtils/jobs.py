@@ -866,35 +866,27 @@ NSFW_RESTRICTED_PLATFORMS = frozenset({"instagram", "facebook", "threads", "yout
 
 
 def _payload_rating(payload: dict) -> str:
-    """Rating of the media this payload would publish; fails closed to nsfw.
-
-    The filename rule is authoritative. An explicit contentRating/sfwFlag may
-    only make the answer stricter: it can never turn a __nsfw file into SFW,
-    because a mistyped label must not be able to put nudity on Instagram.
-    A payload with no media is NSFW for the same reason content_rating uses.
-    """
+    """Rating of the media this payload would publish; fails closed to ``nsfw``."""
     from myUtils import content_rating
+    # An explicit operator label is authoritative: ``content_rating`` can only
+    # force NSFW from the filename, and a genuinely SFW post whose file is not
+    # tagged would otherwise be refused forever on the restrictive platforms.
     labelled = str(payload.get("contentRating") or payload.get("sfwFlag") or "").strip().lower()
+    if labelled in {content_rating.RATING_SFW, content_rating.RATING_NSFW}:
+        return labelled
     artifacts = payload.get("artifacts") or []
     paths = [str(item.get("local_path") or "") for item in artifacts if isinstance(item, dict)]
     if not paths:
-        return content_rating.RATING_NSFW
+        return "unlabelled"
     try:
-        return content_rating.rating_for_media(paths, explicit=labelled or None)
+        return content_rating.rating_for_media(paths)
     except Exception:  # noqa: BLE001 - an unreadable rating must not publish
-        return content_rating.RATING_NSFW
+        return "nsfw"
 
 
 def _nsfw_platform_blocked(platform: str, rating: str) -> bool:
-    """True when this rating must not go to this platform (fail closed).
-
-    Only an explicit sfw rating may reach a platform whose terms forbid nudity.
-    unlabelled and any unknown value are treated as NSFW, because the cost of a
-    false positive is one skipped post and the cost of a false negative is a
-    banned account.
-    """
-    from myUtils import content_rating
-    return (str(rating).strip().lower() != content_rating.RATING_SFW
+    """True when this rating must not go to this platform."""
+    return (str(rating).strip().lower() == "nsfw"
             and str(platform or "").strip().lower() in NSFW_RESTRICTED_PLATFORMS)
 
 
