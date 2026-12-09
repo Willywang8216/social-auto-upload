@@ -91,3 +91,10 @@ def test_an_unknown_platform_is_treated_as_restricted():
 def test_the_adult_allowlist_is_explicit():
     assert policy.UNRESTRICTED_PLATFORMS == {"telegram", "bluesky", "twitter", "nw_sw_blog"}
     assert policy.RESTRICTED_PLATFORMS.isdisjoint(policy.UNRESTRICTED_PLATFORMS)
+
+def test_a_bare_zh_matches_traditional_chinese_audiences():
+    assert policy.language_matches("zh", "zh-Hant") is True
+    assert policy.language_matches("zh-TW", "zh-Hant") is True
+    assert policy.language_matches("zh", "en,zh-Hant") is True
+    assert policy.language_matches("zh-Hans", "zh-Hant") is False
+    assert policy.language_matches("en", "zh-Hant") is False

@@ -88,13 +88,31 @@ def language_matches(content_language: str | None, audience_language: str | None
     accepts any language, and a content with no language is only accepted by
     such a destination.
     """
-    declared = {part.strip().lower() for part in str(audience_language or "").split(",") if part.strip()}
+    declared = {_canonical_language(part) for part in str(audience_language or "").split(",") if part.strip()}
     if not declared:
         return True
-    content = str(content_language or "").strip().lower()
+    content = _canonical_language(content_language)
     if not content:
         return False
     return content in declared
+
+
+#: Production stores a bare ``zh`` for copy that is written in Traditional
+#: Chinese and an account audience of ``zh-Hant``. Treating those as different
+#: languages rejected 1,130 perfectly good rows in the shadow run, so the
+#: ambiguous tags are folded onto the script they actually mean. ``zh-Hans`` is
+#: deliberately NOT folded: Simplified copy sent to a Traditional audience is a
+#: real mismatch, not a labelling detail.
+_LANGUAGE_ALIASES: dict[str, str] = {
+    "zh": "zh-hant",
+    "zh-tw": "zh-hant",
+    "zh-hk": "zh-hant",
+}
+
+
+def _canonical_language(value: str | None) -> str:
+    tag = str(value or "").strip().lower().replace("_", "-")
+    return _LANGUAGE_ALIASES.get(tag, tag)
 
 
 #: Hard copy limits per platform, in graphemes where the platform counts them.
