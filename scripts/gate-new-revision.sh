@@ -112,6 +112,15 @@ wait_component() {
   timeout "$GATE_BUDGET_SECONDS" docker wait "$name" >/dev/null 2>&1 || true
   local status code
   status="$(docker inspect -f '{{.State.Status}}' "$name" 2>/dev/null || echo missing)"
+  # A hung suite used to leave its container running forever: the trap only
+  # removes *exited* containers, so one stuck run held 6 GB and made every later
+  # run time out too (15 hours on 2026-12-08). Kill it and say so.
+  if [[ "$status" == "running" ]]; then
+    log "$component exceeded the gate budget; killing the container"
+    docker kill "$name" >/dev/null 2>&1 || true
+    sleep 2
+    status="$(docker inspect -f '{{.State.Status}}' "$name" 2>/dev/null || echo missing)"
+  fi
   code="$(docker inspect -f '{{.State.ExitCode}}' "$name" 2>/dev/null || echo 1)"
   log "$component status=$status exit=$code"
   [[ "$status" == exited && "$code" == 0 ]]
