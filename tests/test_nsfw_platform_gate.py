@@ -1,5 +1,5 @@
 """NSFW must never reach a platform that forbids nudity, at claim or at send."""
-from myUtils import jobs
+from myUtils import jobs, worker
 
 
 def _payload(*paths, **extra):
@@ -50,3 +50,25 @@ def test_unlabelled_or_unknown_ratings_fail_closed_on_restricted_platforms():
 def test_sfw_is_never_blocked():
     for platform in ("instagram", "facebook", "threads", "youtube", "tiktok"):
         assert jobs._nsfw_platform_blocked(platform, "sfw") is False
+
+
+def test_the_send_time_guard_refuses_nsfw_on_a_restricted_platform(tmp_path):
+    payload = _payload("/x/episode__nsfw-video.mp4")
+    reason = worker._content_guard_error(payload, _target(), tmp_path / "x.db", "instagram")
+    assert reason == "nsfw media is not allowed on instagram"
+
+
+def test_the_send_time_guard_treats_an_untagged_file_as_nsfw(tmp_path):
+    payload = _payload("/x/episode-video.mp4")
+    reason = worker._content_guard_error(payload, _target(), tmp_path / "x.db", "threads")
+    assert reason == "nsfw media is not allowed on threads"
+
+
+def test_the_send_time_guard_allows_sfw_on_a_restricted_platform(tmp_path):
+    payload = _payload("/x/sfw_morning.mp4")
+    assert worker._content_guard_error(payload, _target(), tmp_path / "x.db", "instagram") is None
+
+
+def test_the_send_time_guard_allows_nsfw_on_an_adult_platform(tmp_path):
+    payload = _payload("/x/episode__nsfw-video.mp4")
+    assert worker._content_guard_error(payload, _target(), tmp_path / "x.db", "telegram") is None
