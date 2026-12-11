@@ -338,8 +338,7 @@ def effective_auth_type(
 ) -> str:
     """Normalize an account's auth mode to ``"cookie"`` or ``"api"``.
 
-    The mode is stored under a platform-specific key (``twitterAuthType`` /
-    ``redditAuthType``) on some rows and only under the generic ``auth_type``
+    The mode is stored under a platform-specific key (``twitterAuthType``) on some rows and only under the generic ``auth_type``
     column on others, and its casing is whatever the operator typed. Every
     consumer used to compare the raw value case-sensitively, so ``"API"``
     skipped refresh and a cookie account with no platform key was treated as

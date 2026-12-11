@@ -40,7 +40,7 @@ DB_PATH = Path(os.environ.get("SAU_DB_PATH") or (REPO_ROOT / "db" / "database.db
 # operator's audience overlap:
 #   A) 12:00-14:00 UTC = Taiwan 20:00-22:00 (peak IG/FB) + US ET 08:00-10:00
 #   B) 22:00-01:00 UTC = US ET 18:00-21:00 (peak X/IG) + Taiwan 06:00-09:00
-# YouTube/LinkedIn lean US business hours; Reddit's peak is US afternoon.
+# YouTube/LinkedIn lean US business hours.
 PREFERRED_UTC_HOURS: dict[str, list[int]] = {
     "twitter": [13, 14, 23, 0],
     "bluesky": [13, 22, 23, 0],
@@ -49,7 +49,6 @@ PREFERRED_UTC_HOURS: dict[str, list[int]] = {
     "threads": [12, 13, 23, 0],
     "tiktok": [13, 14, 23, 0],
     "youtube": [14, 15, 16],
-    "reddit": [13, 14, 22],
     "telegram": [12, 13, 22],
     "linkedin": [13, 14, 15],
     "pinterest": [12, 13, 14],

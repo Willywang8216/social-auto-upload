@@ -9,8 +9,7 @@ because the cause is permanent:
 
   * the media is gone (absent locally, absent from Drive, no HTTPS URL) — the
     offload/reconnect tooling has already recovered everything recoverable,
-  * the platform itself refused: a banned subreddit, a submission rule, a title
-    format,
+  * the platform itself refused: a submission rule, a title format,
   * the content guard rejected the copy (placeholder, or wrong language),
   * the platform is in a mode that cannot publish (a TikTok app still in
     development mode),
@@ -81,19 +80,13 @@ PERMANENT_CLASSES: tuple[tuple[str, tuple[str, ...]], ...] = (
     (
         "platform-refused",
         (
-            "SUBREDDIT_NOTALLOWED_BANNED",
             "SUBMIT_VALIDATION",
-            "NO_SELFS",
             "cannot post to private",
             "app is in development mode",
             "Unable to fetch video file from URL",
             "failed to process: no diagnostic",
             "failed to process: Error: Media upl",
             "Range Not Satisfiable",
-            # The Reddit registry refuses every subreddit on the account for
-            # this content (explicit media, or a monetised brand). The rules are
-            # content-based, so the same payload is refused on every retry.
-            "No subreddit on this account can accept this content",
         ),
     ),
     (

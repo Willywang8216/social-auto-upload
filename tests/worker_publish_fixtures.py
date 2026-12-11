@@ -27,7 +27,7 @@ def native_config(platform: str) -> dict:
     if platform == "bluesky":
         return {"did": "did:plc:worker-fixture", "handle": "worker-fixture.test",
                 "appPassword": "fixture-only"}
-    identity = {"twitter": "twitterUserId", "reddit": "userId"}[platform]
+    identity = {"twitter": "twitterUserId"}[platform]
     return {identity: f"offline-{platform}-fixture", "accessToken": "fixture-access",
             "refreshToken": "fixture-refresh", "accessTokenExpiresAt": "2099-01-01T00:00:00+00:00",
             **({"twitterAuthType": "api"} if platform == "twitter" else {})}

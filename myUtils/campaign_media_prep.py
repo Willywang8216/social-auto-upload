@@ -87,8 +87,8 @@ def _resolve_video_file_path_safely(
         return None
     base = (Path(base_dir if base_dir is not None else BASE_DIR) / "videoFile").resolve()
     # file_records hold two shapes: a bare name relative to videoFile/ (what
-    # /upload writes) and an explicit "videoFile/..." (what the reddit and
-    # batch schedulers emit, matching the payload convention). Joining the
+    # /upload writes) and an explicit "videoFile/..." (what the batch
+    # scheduler emits, matching the payload convention). Joining the
     # prefixed shape straight onto ``base`` produced
     # ".../videoFile/videoFile/name", so the media looked absent and the
     # offload fetch-back wrote a nested duplicate instead of the real file.

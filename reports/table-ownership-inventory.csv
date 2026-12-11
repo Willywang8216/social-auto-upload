@@ -11,7 +11,6 @@ campaigns,0002_campaign_profiles_media.py / createTable.py:154,profile_id (NOT N
 campaign_artifacts,0002_campaign_profiles_media.py / createTable.py:173,none (campaign_id FK),n/a,via-campaigns,parent campaigns.workspace_id,none,
 campaign_posts,0002_campaign_profiles_media.py / createTable.py:189,none (campaign_id FK),n/a,via-campaigns,parent campaigns.workspace_id,none,file_record_ids_json added in 0010
 tiktok_oauth_requests,0003_tiktok_review_persistence.py / createTable.py:207,profile_id + account_id,y,direct-workspace_id,via profile/account when set; else legacy workspace,add workspace_id + expires_at; hash state,state_token PK is globally scoped with no expiry
-reddit_oauth_requests,0005_reddit_oauth_persistence.py / createTable.py:225,profile_id + account_id,y,direct-workspace_id,via profile/account when set; else legacy workspace,add workspace_id + expires_at; hash state,
 youtube_oauth_requests,0006_youtube_oauth_persistence.py / createTable.py:243,profile_id + account_id,y,direct-workspace_id,via profile/account when set; else legacy workspace,add workspace_id + expires_at; hash state,
 meta_oauth_requests,0007_meta_oauth_persistence.py / createTable.py:261,profile_id + account_id,y,direct-workspace_id,via profile/account when set; else legacy workspace,add workspace_id + expires_at; hash state,
 threads_oauth_requests,0008_threads_oauth_persistence.py / createTable.py:280,profile_id + account_id,y,direct-workspace_id,via profile/account when set; else legacy workspace,add workspace_id + expires_at; hash state,

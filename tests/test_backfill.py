@@ -35,7 +35,25 @@ def _load_migration_tenant_tables() -> tuple[str, ...]:
 @unittest.skipUnless(sqlalchemy_available, "SQLAlchemy not installed")
 class TenantTableListTests(unittest.TestCase):
     def test_matches_migration_list(self) -> None:
-        self.assertEqual(tuple(TENANT_TABLES), tuple(_load_migration_tenant_tables()))
+        # 0017 backfilled every tenant table that existed then. ``TENANT_TABLES``
+        # must track the tables that still exist, so a later migration may drop
+        # one (0032 dropped ``reddit_oauth_requests``) without leaving the list
+        # pointing at a table no install has.
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "schema.db"
+            create_table.bootstrap(path)
+            conn = sqlite3.connect(path)
+            try:
+                live = {
+                    row[0]
+                    for row in conn.execute(
+                        "SELECT name FROM sqlite_master WHERE type='table'"
+                    )
+                }
+            finally:
+                conn.close()
+        expected = tuple(t for t in _load_migration_tenant_tables() if t in live)
+        self.assertEqual(tuple(TENANT_TABLES), expected)
 
 
 @unittest.skipUnless(sqlalchemy_available, "SQLAlchemy not installed")

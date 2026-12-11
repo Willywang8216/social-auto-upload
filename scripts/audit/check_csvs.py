@@ -125,7 +125,7 @@ def main() -> int:
         "user_info", "file_records", "profiles", "accounts", "publish_jobs",
         "publish_job_targets", "media_groups", "media_group_items", "campaigns",
         "campaign_artifacts", "campaign_posts", "tiktok_oauth_requests",
-        "reddit_oauth_requests", "youtube_oauth_requests", "meta_oauth_requests",
+        "youtube_oauth_requests", "meta_oauth_requests",
         "threads_oauth_requests", "twitter_oauth_requests", "tiktok_review_events",
         "account_events", "video_analytics_videos", "video_analytics_snapshots",
         "analytics_sync_log", "storage_backends", "tiktok_publish_status",
@@ -208,7 +208,7 @@ def main() -> int:
     ])
     if rows:
         platforms = {row["platform"].strip() for row in rows}
-        expected_platforms = {"meta", "youtube", "reddit", "twitter", "threads",
+        expected_platforms = {"meta", "youtube", "twitter", "threads",
                               "tiktok", "patreon"}
         if platforms != expected_platforms:
             problem(f"{name}: platforms {sorted(platforms)} != expected {sorted(expected_platforms)}")

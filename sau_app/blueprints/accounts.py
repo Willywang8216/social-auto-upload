@@ -107,7 +107,7 @@ def import_cookies(account_id):
                     cookies.append({
                         'name': str(item['name']),
                         'value': str(item['value']),
-                        'domain': str(item.get('domain') or '.reddit.com'),
+                        'domain': str(item.get('domain') or ''),
                         'path': str(item.get('path') or '/'),
                         'expires': item.get('expires', -1),
                         'httpOnly': bool(item.get('httpOnly', False)),
@@ -129,7 +129,7 @@ def import_cookies(account_id):
                 continue
             if len(parts) >= 2:
                 name, value = parts[0], parts[1]
-                domain = parts[2] if len(parts) > 2 else '.reddit.com'
+                domain = parts[2] if len(parts) > 2 else ''
                 path = parts[3] if len(parts) > 3 else '/'
                 expires_raw = parts[4] if len(parts) > 4 else '-1'
                 try:

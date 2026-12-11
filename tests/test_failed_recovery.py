@@ -31,7 +31,7 @@ def schema(tmp_path_factory):
 def isolated_policy(monkeypatch):
     for platform in recovery.profiles.SUPPORTED_PLATFORMS:
         monkeypatch.delenv(f"SAU_{platform.upper()}_ENABLED", raising=False)
-    for name in ("SAU_X_DIRECT_PUBLISH", "SAU_REDDIT_DIRECT_PUBLISH", "SAU_SOCIAMONIALS_FALLBACK"):
+    for name in ("SAU_X_DIRECT_PUBLISH", "SAU_SOCIAMONIALS_FALLBACK"):
         monkeypatch.delenv(name, raising=False)
     monkeypatch.setattr(jobs, "_now_iso", lambda: NOW.isoformat())
     monkeypatch.setattr(recovery.publish_orchestrator, "MIN_GAP_MINUTES", 30)
@@ -347,7 +347,6 @@ def test_terminal_or_invalid_parent_intent_cannot_be_reopened(db_path, state):
 
 
 @pytest.mark.parametrize("platform,flag,value", [
-    ("reddit", "SAU_REDDIT_ENABLED", "1"), ("reddit", "SAU_REDDIT_ENABLED", "0"),
     ("threads", "SAU_THREADS_ENABLED", "0"), ("twitter", "SAU_X_DIRECT_PUBLISH", "off"),
     ("threads", "SAU_THREADS_ENABLED", "malformed"),
 ])

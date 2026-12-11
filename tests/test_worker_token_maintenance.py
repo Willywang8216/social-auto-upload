@@ -90,9 +90,9 @@ class WorkerStalenessTests(unittest.TestCase):
                 self.assertFalse(self.worker._is_account_stale(_account(platform, config)))
 
     def test_short_lived_platforms_keep_tight_skew(self) -> None:
-        # reddit/twitter/tiktok/youtube must NOT be refreshed 3 days early —
+        # twitter/tiktok/youtube must NOT be refreshed 3 days early —
         # that would churn tokens and risk rate limits.
-        for platform in ("reddit", "twitter", "tiktok", "youtube"):
+        for platform in ("twitter", "tiktok", "youtube"):
             config = {"accessToken": "a", "refreshToken": "r",
                       "accessTokenExpiresAt": _aware(timedelta(days=3))}
             with self.subTest(platform=platform):
@@ -142,7 +142,6 @@ class BackendEffectiveSkewTests(unittest.TestCase):
         self.assertEqual(_effective_refresh_skew("instagram", 3600), _LONG_LIVED_REFRESH_MARGIN_SECONDS)
         self.assertEqual(_effective_refresh_skew("threads", 3600), _LONG_LIVED_REFRESH_MARGIN_SECONDS)
         # Short-lived platforms are returned untouched.
-        self.assertEqual(_effective_refresh_skew("reddit", 3600), 3600)
         self.assertEqual(_effective_refresh_skew("youtube", 3600), 3600)
         self.assertEqual(_effective_refresh_skew("tiktok", 3600), 3600)
 
@@ -163,10 +162,10 @@ class BackendEffectiveSkewTests(unittest.TestCase):
         # 1-hour maintenance window, but the 7-day margin flags it stale.
         self.assertTrue(_is_refreshable_account_stale(fb, skew_seconds=3600))
 
-        reddit = _account("reddit", {
+        youtube = _account("youtube", {
             "accessToken": "a", "accessTokenExpiresAt": _aware(timedelta(days=3)),
         })
-        self.assertFalse(_is_refreshable_account_stale(reddit, skew_seconds=3600))
+        self.assertFalse(_is_refreshable_account_stale(youtube, skew_seconds=3600))
 
         broken_twitter = _account("twitter", {
             "twitterAuthType": "api", "accessToken": "expired", "refreshToken": "present",

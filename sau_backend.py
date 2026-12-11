@@ -1137,7 +1137,7 @@ def login():
 
     account_id_raw = request.args.get('accountId')
 
-    # New cookie-acquire flow for structured accounts (Reddit, Twitter, etc.)
+    # New cookie-acquire flow for structured accounts (Twitter, etc.)
     if account_id_raw:
         db_path = _current_db_path()
         try:
@@ -2005,7 +2005,7 @@ _REFRESHABLE_PLATFORMS = (
 # leaves ~6 retry attempts, so a deploy/restart or a transient upstream error in
 # that window strands the account and forces a manual OAuth reconnect. A 7-day
 # margin gives ~1000 attempts (at a 10-min loop) while still refreshing only
-# every ~53 days. Short-lived platforms (reddit/youtube/twitter/tiktok) keep the
+# every ~53 days. Short-lived platforms (youtube/twitter/tiktok) keep the
 # caller's small skew so they are not refreshed on every single loop.
 _LONG_LIVED_TOKEN_PLATFORMS = frozenset({
     profile_registry.PLATFORM_FACEBOOK,
@@ -2107,7 +2107,7 @@ def _is_refreshable_account_stale(account: profile_registry.Account, *, skew_sec
     if account.platform in {profile_registry.PLATFORM_FACEBOOK, profile_registry.PLATFORM_INSTAGRAM}:
         return token_maintenance.meta_maintenance_due(config, margin_seconds=effective_skew)
     # Cookie-based accounts don't have API tokens to refresh. Use the shared
-    # normalizer for both Reddit and X so DB-only and mixed-case auth modes are
+    # normalizer for X so DB-only and mixed-case auth modes are
     # treated consistently by backend maintenance and the worker.
     auth_type = profile_registry.effective_auth_type(
         config, account.auth_type, account.platform

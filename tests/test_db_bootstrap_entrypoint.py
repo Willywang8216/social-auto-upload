@@ -14,6 +14,16 @@ from myUtils import db_bootstrap
 ROOT = Path(__file__).resolve().parents[1]
 
 
+def _expected_head() -> str:
+    """The revision the migrations currently end at, not a stale literal."""
+    from alembic.config import Config
+    from alembic.script import ScriptDirectory
+
+    cfg = Config(str(createTable.ALEMBIC_INI_PATH))
+    cfg.set_main_option("script_location", str(ROOT / "migrations"))
+    return ScriptDirectory.from_config(cfg).get_current_head()
+
+
 def test_source_bootstrap_facade_preserves_canonical_api():
     assert db_bootstrap is createTable
     assert db_bootstrap.bootstrap is createTable.bootstrap
@@ -41,7 +51,7 @@ def test_image_bootstrap_ignores_shadowing_data_directory(tmp_path):
     assert result.returncode == 0, result.stderr
     conn = sqlite3.connect(database)
     try:
-        assert conn.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0031_ops_canary_and_guard"
+        assert conn.execute("SELECT version_num FROM alembic_version").fetchone()[0] == _expected_head()
         assert "lease_token" in {row[1] for row in conn.execute("PRAGMA table_info(publish_job_targets)")}
         assert "publish_alert_outbox" in {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
     finally:

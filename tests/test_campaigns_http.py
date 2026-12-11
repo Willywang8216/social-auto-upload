@@ -1323,23 +1323,6 @@ class CampaignApiTests(unittest.TestCase):
         self.client.post(
             f'/profiles/{profile_id}/accounts',
             json={
-                'platform': 'reddit',
-                'accountName': 'brand-reddit',
-                'authType': 'oauth',
-                'config': {
-                    'accessToken': 'reddit-token',
-                    'redditUserName': 'reddit-user',
-                    'accessTokenExpiresAt': '2099-01-02T00:00:00+00:00',
-                    'subreddits': ['suba'],
-                    'clientIdEnv': 'REDDIT_CLIENT_ID',
-                    'clientSecretEnv': 'REDDIT_CLIENT_SECRET',
-                    'refreshTokenEnv': 'REDDIT_REFRESH_TOKEN',
-                },
-            },
-        )
-        self.client.post(
-            f'/profiles/{profile_id}/accounts',
-            json={
                 'platform': 'facebook',
                 'accountName': 'brand-facebook',
                 'authType': 'oauth',

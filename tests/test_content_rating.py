@@ -76,7 +76,7 @@ class RestrictAccountsTests(unittest.TestCase):
     def _profile(self):
         return [
             _Acct(118, "bluesky"), _Acct(116, "telegram"), _Acct(123, "twitter"),
-            _Acct(105, "reddit"), _Acct(11, "facebook"), _Acct(72, "instagram"),
+            _Acct(105, "discord"), _Acct(11, "facebook"), _Acct(72, "instagram"),
             _Acct(62, "threads"), _Acct(110, "youtube"), _Acct(109, "tiktok"),
         ]
 

@@ -18,6 +18,7 @@ from unittest.mock import Mock, patch
 
 import pytest
 from alembic import command
+from alembic.script import ScriptDirectory
 from alembic.config import Config
 
 from db import createTable as create_table
@@ -43,7 +44,9 @@ def schema_db(tmp_path_factory):
     command.stamp(cfg, create_table.RAW_SCHEMA_REVISION)
     command.upgrade(cfg, "head")
     with closing(sqlite3.connect(path)) as conn:
-        assert conn.execute("SELECT version_num FROM alembic_version").fetchone()[0] == "0031_ops_canary_and_guard"
+        assert conn.execute("SELECT version_num FROM alembic_version").fetchone()[0] == (
+            ScriptDirectory.from_config(cfg).get_current_head()
+        )
         assert conn.execute("SELECT COUNT(*) FROM publish_submissions").fetchone()[0] == 0
         assert conn.execute("SELECT COUNT(*) FROM publish_alert_outbox").fetchone()[0] == 0
     return path

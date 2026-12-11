@@ -149,7 +149,7 @@ class CollectorTests(unittest.TestCase):
         conn = sqlite3.connect(self.db)
         conn.execute(
             "INSERT INTO publish_job_targets (job_id, account_ref, file_ref, status, finished_at, last_error) "
-            "VALUES (1, 'account:11', 'x', 'failed', ?, 'Reddit publishing is disabled by the operator')",
+            "VALUES (1, 'account:11', 'x', 'failed', ?, 'TikTok publishing is disabled by the operator')",
             (now,))
         conn.commit()
         conn.close()

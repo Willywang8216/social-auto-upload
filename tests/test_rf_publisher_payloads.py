@@ -1,11 +1,9 @@
 """Tests for rf-publisher-payloads fixes.
 
 Covers:
-1. Reddit RATELIMIT errors are retryable
-2. Reddit empty subreddits array is non-retryable with actionable error
-3. TikTok empty title validation
-4. Sociamonials video URL normalization and delivery failure handling
-5. nw_sw_blog 409 conflict idempotent handling
+1. TikTok empty title validation
+2. Sociamonials video URL normalization and delivery failure handling
+3. nw_sw_blog 409 conflict idempotent handling
 """
 
 from __future__ import annotations
@@ -76,14 +74,6 @@ class _RecordingSession:
         return self._next()
 
 
-# --------------------------------------------------------------------------- #
-# 1. Reddit RATELIMIT errors are retryable
-# --------------------------------------------------------------------------- #
-
-
-
-
-
 def test_tiktok_empty_title_raises_clear_error():
     """TikTok with empty message should raise a clear, non-retryable error."""
     account = SimpleNamespace(config={"accessToken": "tt-token"})
@@ -126,7 +116,7 @@ def test_tiktok_with_valid_title_succeeds():
 
 
 # --------------------------------------------------------------------------- #
-# 4. Sociamonials video URL normalization
+# 2. Sociamonials video URL normalization
 # --------------------------------------------------------------------------- #
 
 def test_sociamonials_normalizes_video_url_with_spaces():
@@ -181,7 +171,7 @@ def test_sociamonials_delivery_failure_on_inaccessible_url():
 
 
 # --------------------------------------------------------------------------- #
-# 5. nw_sw_blog 409 conflict idempotent handling
+# 3. nw_sw_blog 409 conflict idempotent handling
 # --------------------------------------------------------------------------- #
 
 def test_nw_sw_blog_409_conflict_retries_with_fresh_sha():

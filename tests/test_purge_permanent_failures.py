@@ -51,12 +51,8 @@ class PermanentFailureClassificationTests(unittest.TestCase):
 
     def test_platform_refusal_is_permanent(self):
         for message in (
-            "PreparedPublishError: Reddit submit failed: SUBREDDIT_NOTALLOWED_BANNED",
             "SUBMIT_VALIDATION_LINK_WHITELIST",
-            "NO_SELFS: This community doesn't allow text posts",
             "TikTok app is in development mode",
-            "PreparedPublishError: No subreddit on this account can accept this content: "
-            "r/NudistMen: does not accept explicit content",
         ):
             with self.subTest(message=message):
                 self.assertEqual(mod.classify(message), "platform-refused")

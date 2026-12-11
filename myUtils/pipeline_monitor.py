@@ -7,7 +7,7 @@ silently on this box:
   * the app container / ``/healthz`` (deploys, OOM, bad image),
   * the offload-to-Drive run (a non-zero rc means media can no longer move out
     of the VPS, which eventually fills the disk),
-  * publish targets that failed recently (grouped by error, so "Reddit is
+  * publish targets that failed recently (grouped by error, so "platform
     disabled" is one line, not fifty),
   * campaigns stuck in ``needs_review`` (prep failed — nothing will publish),
   * work overdue after both its schedule and retry delay, not future posts,

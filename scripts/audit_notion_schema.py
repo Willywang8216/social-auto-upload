@@ -95,7 +95,7 @@ _SECRET = re.compile(r"(?:secret_|ntn_|sk-)[A-Za-z0-9_\-]{10,}")
 PIPELINE_PLATFORMS = (
     "douyin", "kuaishou", "xiaohongshu", "tencent", "bilibili", "tiktok",
     "baijiahao", "medium", "substack", "twitter", "facebook", "instagram",
-    "reddit", "telegram", "youtube", "threads", "discord", "patreon",
+    "telegram", "youtube", "threads", "discord", "patreon",
     "teaching_blog", "nw_sw_blog", "bluesky",
 )
 

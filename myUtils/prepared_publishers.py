@@ -4094,8 +4094,8 @@ def publish_nw_sw_blog_sync(
         #
         # Two blog posts publishing at the same time race on the branch: GitHub
         # answers the second PUT with 409 "is at <sha> but expected <sha>" and the
-        # post was lost (target 7469, 2026-10-22 13:40 — the only non-Reddit
-        # publish failure that day). One retry was not enough because the retry
+        # post was lost (target 7469, 2026-10-22 13:40). One retry was not enough
+        # because the retry itself can lose the same race, so re-read the SHA and
         # itself can lose the same race, so re-read the SHA and retry a few times
         # with a short backoff, and treat "the file already contains exactly what
         # we want" as success.

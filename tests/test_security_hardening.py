@@ -189,7 +189,6 @@ class OAuthPayloadSafetyTests(unittest.TestCase):
         # Find the callback_payload construction for this platform
         patterns = {
             "youtube": r"callback_payload = \{[^}]+\}",
-            "reddit": r"callback_payload = \{[^}]+\}",
             "twitter": r"callback_payload = \{[^}]+\}",
         }
 
@@ -229,11 +228,6 @@ class OAuthPayloadSafetyTests(unittest.TestCase):
         fields = self._get_callback_payload_fields("youtube")
         self.assertNotIn("accessToken", fields, "YouTube callback payload should not contain accessToken")
         self.assertNotIn("refreshToken", fields, "YouTube callback payload should not contain refreshToken")
-
-    def test_reddit_no_tokens_in_payload(self):
-        fields = self._get_callback_payload_fields("reddit")
-        self.assertNotIn("accessToken", fields, "Reddit callback payload should not contain accessToken")
-        self.assertNotIn("refreshToken", fields, "Reddit callback payload should not contain refreshToken")
 
     def test_twitter_no_tokens_in_payload(self):
         fields = self._get_callback_payload_fields("twitter")

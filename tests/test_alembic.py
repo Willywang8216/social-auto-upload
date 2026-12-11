@@ -77,7 +77,6 @@ class AlembicBaselineTests(unittest.TestCase):
             "campaign_artifacts",
             "campaign_posts",
             "tiktok_oauth_requests",
-            "reddit_oauth_requests",
             "youtube_oauth_requests",
             "meta_oauth_requests",
             "threads_oauth_requests",

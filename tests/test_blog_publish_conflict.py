@@ -2,8 +2,8 @@
 
 GitHub answers the second PUT with 409 "is at <sha> but expected <sha>" when two
 posts land on the same branch at the same time. One retry was not enough: target
-7469 (NW Blog, 2026-10-22 13:40) failed that way — the only non-Reddit publish
-failure that day — and the post was silently lost.
+7469 (NW Blog, 2026-10-22 13:40) failed that way and the post was
+silently lost.
 """
 
 from __future__ import annotations

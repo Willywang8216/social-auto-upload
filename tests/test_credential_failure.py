@@ -1,10 +1,10 @@
 """Revoked/expired credentials are permanent until a human re-authorises.
 
-Reddit returned ``HTTP 401 {'message': 'Unauthorized'}`` on both the app-only and
-refresh token exchange (the app credentials themselves are rejected), and the
-cookie uploader raised ``Please log in to do that``. Those are not retryable, so
-the worker must stop after one attempt and say why, rather than burn three
-attempts and re-route to the fallback.
+A provider answered ``HTTP 401 {'message': 'Unauthorized'}`` on both the
+app-only and refresh token exchange (the app credentials themselves are
+rejected), and a cookie uploader raised ``Please log in to do that``. Those are
+not retryable, so the worker must stop after one attempt and say why, rather
+than burn three attempts and re-route to the fallback.
 """
 
 from __future__ import annotations
@@ -20,7 +20,7 @@ from myUtils.worker import _is_credential_failure  # noqa: E402
 
 
 class CredentialFailureTests(unittest.TestCase):
-    def test_reddit_401_is_credential(self):
+    def test_401_is_credential(self):
         self.assertTrue(
             _is_credential_failure(
                 "PreparedPublishError: HTTP 401: {'message': 'Unauthorized', 'error': 401}"
@@ -29,7 +29,7 @@ class CredentialFailureTests(unittest.TestCase):
 
     def test_please_log_in_is_credential(self):
         self.assertTrue(
-            _is_credential_failure("RuntimeError: Reddit API error: Please log in to do that.")
+            _is_credential_failure("RuntimeError: X API error: Please log in to do that.")
         )
 
     def test_invalid_grant_is_credential(self):
@@ -44,7 +44,7 @@ class CredentialFailureTests(unittest.TestCase):
         )
         self.assertFalse(
             _is_credential_failure(
-                "PreparedPublishError: Reddit submit failed: RATELIMIT take a break"
+                "PreparedPublishError: Twitter submit failed: rate limit exceeded"
             )
         )
         self.assertFalse(_is_credential_failure(""))
