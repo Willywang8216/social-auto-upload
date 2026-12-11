@@ -99,7 +99,7 @@ class WorkerStalenessTests(unittest.TestCase):
                 self.assertFalse(self.worker._is_account_stale(_account(platform, config)))
 
     def test_short_lived_stale_within_five_minutes(self) -> None:
-        acct = _account("reddit", {
+        acct = _account("youtube", {
             "accessToken": "a", "refreshToken": "r",
             "accessTokenExpiresAt": _aware(timedelta(minutes=2)),
         })

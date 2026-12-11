@@ -284,7 +284,7 @@ def accounts_events_list():
 def accounts_health_summary():
     db_path = _current_db_path()
     accounts = profile_registry.list_accounts(db_path=db_path)
-    refresh_platforms = {profile_registry.PLATFORM_TIKTOK, profile_registry.PLATFORM_REDDIT, profile_registry.PLATFORM_YOUTUBE, profile_registry.PLATFORM_THREADS}
+    refresh_platforms = {profile_registry.PLATFORM_TIKTOK, profile_registry.PLATFORM_YOUTUBE, profile_registry.PLATFORM_THREADS}
     check_platforms = {profile_registry.PLATFORM_FACEBOOK, profile_registry.PLATFORM_INSTAGRAM, profile_registry.PLATFORM_THREADS, profile_registry.PLATFORM_TELEGRAM, profile_registry.PLATFORM_DISCORD}
 
     from myUtils.publish_readiness import destination_readiness
@@ -558,8 +558,6 @@ def api_accounts():
             handle = config.get("displayName") or config.get("openId") or ""
         elif platform == "youtube":
             handle = config.get("channelTitle") or ""
-        elif platform == "reddit":
-            handle = config.get("redditUserName") or ""
         elif platform == "twitter":
             handle = config.get("twitterUserName") or ""
         elif platform == "bluesky":
@@ -572,7 +570,7 @@ def api_accounts():
         is_meta = platform in ("facebook", "instagram")
         if is_meta:
             expiry_raw = config.get("metaUserAccessTokenExpiresAt") or config.get("accessTokenExpiresAt") or ""
-        elif platform in ("tiktok", "reddit", "youtube", "threads", "twitter"):
+        elif platform in ("tiktok", "youtube", "threads", "twitter"):
             expiry_raw = config.get("accessTokenExpiresAt") or ""
 
         auth_type = getattr(a, "auth_type", "") or "cookie"

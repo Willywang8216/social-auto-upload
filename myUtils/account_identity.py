@@ -23,7 +23,6 @@ _IDENTITY_FIELDS: dict[str, tuple[str, ...]] = {
     "twitter": ("twitterUserId", "userId", "user_id"),
     "telegram": ("botId", "chatId", "chat_id"),
     "bluesky": ("did",),
-    "reddit": ("userId", "user_id"),
 }
 
 

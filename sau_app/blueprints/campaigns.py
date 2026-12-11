@@ -446,7 +446,6 @@ def api_campaign_generate(campaign_id):
     for acc in accounts:
         context = {
             "user_notes": mg_dict.get("notes", "") or mg_dict.get("user_notes", ""),
-            "subreddit": acc.config.get("subreddits", [""])[0] if acc.platform == "reddit" else "",
             "language": _account_audience_language(acc, profile),
         }
         if acc.platform == "youtube":

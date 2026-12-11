@@ -100,20 +100,19 @@ class ProfileRegistryTests(unittest.TestCase):
         self.assertTrue(profiles.platform_supports_sheet_export(profiles.PLATFORM_INSTAGRAM))
         self.assertFalse(profiles.platform_supports_sheet_export(profiles.PLATFORM_TELEGRAM))
         self.assertFalse(profiles.platform_supports_direct_publish(profiles.PLATFORM_PATREON))
-        self.assertFalse(profiles.platform_requires_cookie(profiles.PLATFORM_REDDIT))
 
     def test_add_account_supports_structured_config(self) -> None:
         profile = profiles.create_profile("Brand", db_path=self.db_path)
         account = profiles.add_account(
             profile.id,
-            profiles.PLATFORM_REDDIT,
+            profiles.PLATFORM_YOUTUBE,
             "brand-main",
             auth_type="oauth",
-            config={"subreddits": ["a", "b"]},
+            config={"channelId": "UC123"},
             db_path=self.db_path,
         )
         self.assertEqual(account.auth_type, "oauth")
-        self.assertEqual(account.config, {"subreddits": ["a", "b"]})
+        self.assertEqual(account.config, {"channelId": "UC123"})
         self.assertEqual(account.cookie_path, "")
         self.assertTrue(account.enabled)
 
@@ -121,7 +120,7 @@ class ProfileRegistryTests(unittest.TestCase):
         profile = profiles.create_profile("NicknameBrand", db_path=self.db_path)
         account = profiles.add_account(
             profile.id,
-            profiles.PLATFORM_REDDIT,
+            profiles.PLATFORM_YOUTUBE,
             "brand-main",
             auth_type="oauth",
             nickname="Acme Main",

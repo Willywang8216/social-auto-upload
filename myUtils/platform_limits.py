@@ -26,7 +26,6 @@ MESSAGE_MAX_CHARS: dict[str, int | None] = {
     "threads": 500,
     "tiktok": 2200,          # video caption; photo title/description are separate
     "youtube": 5000,         # description UTF-8 BYTES; title is separate below
-    "reddit": 40000,         # self-post body
     "telegram": 4096,        # text-only message; media caption is 1024
     "linkedin": 3000,
     "pinterest": 800,        # description (in-app textbox is 250)
@@ -43,7 +42,6 @@ MESSAGE_MAX_CHARS: dict[str, int | None] = {
 TELEGRAM_CAPTION_MAX_CHARS = 1024
 YOUTUBE_TITLE_MAX_CHARS = 100
 YOUTUBE_TAGS_MAX_CHARS = 500
-REDDIT_TITLE_MAX_CHARS = 300
 BLUESKY_BYTE_MAX = 3000
 YOUTUBE_DESCRIPTION_MAX_BYTES = 5000
 TIKTOK_CAPTION_MAX_UTF16 = 2200
@@ -65,7 +63,6 @@ MEDIA_MAX_MB: dict[str, int] = {
     "threads": 1000,
     "tiktok": 4000,
     "youtube": 256000,
-    "reddit": 1000,
     "telegram": 2000,
     "linkedin": 5000,
     "pinterest": 2000,
@@ -84,7 +81,6 @@ VIDEO_MAX_SECONDS: dict[str, float | None] = {
     "threads": 240.0,
     "tiktok": 600.0,        # SAU compatibility cap; inbox upload <=600s, Direct Post uses creator allowance
     "youtube": 43200.0,
-    "reddit": 900.0,
     "linkedin": 900.0,
     "pinterest": 300.0,
     "telegram": None,
@@ -98,7 +94,6 @@ MAX_IMAGES: dict[str, int] = {
     "instagram": 10,
     "threads": 10,         # conservative implemented carousel route (not app max)
     "tiktok": 35,
-    "reddit": 20,
     "telegram": 10,
     "linkedin": 20,
     "pinterest": 1,
@@ -110,7 +105,6 @@ MAX_VIDEOS: dict[str, int] = {
     "instagram": 1,
     "threads": 1,
     "tiktok": 1,
-    "reddit": 1,
     "telegram": 1,         # this publisher implements image albums, not video albums
     "linkedin": 1,
     "pinterest": 1,
@@ -121,7 +115,7 @@ MAX_VIDEOS: dict[str, int] = {
 # instead of silently treating its limit as "unlimited").
 SUPPORTED_PLATFORMS: frozenset[str] = frozenset(
     {"twitter", "bluesky", "facebook", "instagram", "threads", "tiktok",
-     "youtube", "reddit", "telegram", "linkedin", "pinterest"}
+     "youtube", "telegram", "linkedin", "pinterest"}
 )
 
 # Sociamonials network codes -> the same limits.
@@ -133,7 +127,6 @@ NETWORK_TO_PLATFORM: dict[str, str] = {
     "thrd": "threads",
     "tiktok": "tiktok",
     "yt": "youtube",
-    "reddit": "reddit",
     "telegram": "telegram",
     "ln": "linkedin",
     "pi": "pinterest",
@@ -217,8 +210,6 @@ IMAGE_PREPARATION_POLICIES: dict[str, dict] = {
     # A 1080-pixel long edge is a conservative, orientation-independent policy.
     "tiktok": {"route": "Direct Post photo compatibility", "max_bytes": 20_000_000,
                "formats": ("JPEG",), "max_width": 1080, "max_height": 1080},
-    "reddit": {"route": "native gallery compatibility", "max_bytes": 20_000_000,
-               "formats": ("JPEG", "PNG")},
     "telegram": {"route": "Bot API sendPhoto / media group", "max_bytes": 10_000_000,
                  "formats": ("JPEG", "PNG"), "max_dimension_sum": 10_000,
                  "min_aspect_ratio": 1 / 20, "max_aspect_ratio": 20.0},

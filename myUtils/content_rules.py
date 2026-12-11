@@ -286,7 +286,6 @@ PLATFORM_RULES: dict[str, PlatformRule] = {
     "telegram": PlatformRule("telegram", max_chars=platform_limits.message_max_chars("telegram")),
     "youtube": PlatformRule("youtube", max_chars=platform_limits.message_max_chars("youtube")),
     "tiktok": PlatformRule("tiktok", max_chars=platform_limits.message_max_chars("tiktok")),
-    "reddit": PlatformRule("reddit", max_chars=platform_limits.message_max_chars("reddit")),
     "discord": PlatformRule("discord", max_chars=platform_limits.message_max_chars("discord")),
     "linkedin": PlatformRule("linkedin", max_chars=platform_limits.message_max_chars("linkedin")),
     "pinterest": PlatformRule("pinterest", max_chars=platform_limits.message_max_chars("pinterest")),

@@ -91,7 +91,6 @@ class AuthGateTests(unittest.TestCase):
             "/robots.txt",
             "/sitemap.xml",
             "/oauth/tiktok/callback",
-            "/oauth/reddit/callback",
             "/oauth/youtube/callback",
             "/oauth/meta/callback",
             "/oauth/threads/callback",

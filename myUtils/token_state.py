@@ -17,8 +17,8 @@ from myUtils.secret_redaction import redact_text
 CREDENTIAL_KEYS = frozenset({
     "accessToken", "refreshToken", "metaUserAccessToken", "accessTokenEnv",
     "refreshTokenEnv", "metaUserAccessTokenEnv", "pageId", "igUserId",
-    "threadUserId", "userId", "openId", "channelId", "redditUserName",
-    "twitterUserId", "twitterAuthType", "redditAuthType", "clientIdEnv",
+    "threadUserId", "userId", "openId", "channelId",
+    "twitterUserId", "twitterAuthType", "clientIdEnv",
     "clientSecretEnv", "consumerKeyEnv", "consumerSecretEnv",
     'patreonUserId', 'patreonAuthType', 'campaignId',
 })

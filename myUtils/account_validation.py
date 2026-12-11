@@ -82,6 +82,13 @@ def validate_structured_account_config(
     warnings: list[str] = []
     metadata: dict[str, Any] = {}
 
+    if platform == profiles.PLATFORM_REDDIT:
+        # Retired 2026-12-11: support was removed, so accepting an account row
+        # would only create work the publisher can never pick up. Refuse early,
+        # before the generic platform checks can raise.
+        errors.append("Reddit support has been retired; choose another platform")
+        return AccountValidationResult(valid=False, errors=errors, warnings=warnings, metadata=metadata)
+
     if platform not in SUPPORTED_VALIDATION_PLATFORMS:
         errors.append(f"Unsupported platform: {platform}")
         return AccountValidationResult(valid=False, errors=errors, warnings=warnings, metadata=metadata)
@@ -105,10 +112,6 @@ def validate_structured_account_config(
             if not has_access_token and not cookie_path:
                 errors.append("Patreon 帳號需要 cookiePath 或 OAuth accessToken")
 
-    if platform == profiles.PLATFORM_REDDIT:
-        # Retired 2026-12-11: Reddit support was removed, so an account row for it
-        # would silently accept work it can never publish.
-        errors.append("Reddit support has been retired; choose another platform")
 
     if platform == profiles.PLATFORM_TELEGRAM:
         from myUtils.prepared_publishers import _telegram_chat_id_list, _telegram_is_mtproto

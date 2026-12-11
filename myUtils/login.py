@@ -91,24 +91,6 @@ async def _browser_cookie_gen(
         status_queue.put("200")
 
 
-async def reddit_cookie_gen(cookie_path: str, status_queue) -> None:
-    """Open Reddit login page, wait for user to log in, save storage_state."""
-
-    async def _is_logged_in(page):
-        try:
-            logged_in = await page.locator("text=Create Post").count() > 0
-            if logged_in:
-                await asyncio.sleep(0.5)
-            return logged_in
-        except Exception:
-            return False
-
-    await _browser_cookie_gen(
-        login_url="https://www.reddit.com/login",
-        cookie_path=cookie_path,
-        status_queue=status_queue,
-        success_check=_is_logged_in,
-    )
 
 
 async def twitter_cookie_gen(cookie_path: str, status_queue) -> None:

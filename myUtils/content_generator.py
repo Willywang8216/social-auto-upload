@@ -449,25 +449,6 @@ User notes: {context.get('user_notes', '')}
 Return ONLY a JSON object: {{"message": "...", "hashtags": [...]}}"""
 
 
-def _build_reddit_prompt(profile: dict, media_info: dict, context: dict) -> str:
-    subreddit = context.get("subreddit", "")
-    rules = context.get("subreddit_rules", "")
-    return f"""Generate a Reddit post.
-
-Rules:
-- Title: attention-grabbing but not clickbait
-- Body: detailed and authentic
-- Respect subreddit rules if provided
-
-Profile brand: {profile.get('name', '')}
-Subreddit: {subreddit}
-Subreddit rules: {rules}
-
-Content topic: {media_info.get('topic', '')}
-Key points: {media_info.get('key_points', '')}
-User notes: {context.get('user_notes', '')}
-
-Return ONLY a JSON object: {{"title": "...", "message": "..."}}"""
 
 
 def _build_telegram_prompt(profile: dict, media_info: dict, context: dict) -> str:
@@ -571,7 +552,6 @@ PLATFORM_PROMPTS = {
     "facebook": _build_facebook_prompt,
     "youtube": _build_youtube_prompt,
     "tiktok": _build_tiktok_prompt,
-    "reddit": _build_reddit_prompt,
     "telegram": _build_telegram_prompt,
     "patreon": _build_patreon_prompt,
     "discord": _build_discord_prompt,

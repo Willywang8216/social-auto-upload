@@ -96,7 +96,7 @@ def _check_token_validity(account, platform: str, config: dict) -> tuple[bool, s
     from myUtils import profiles
     if profiles.effective_auth_type(config, getattr(account, "auth_type", None), platform) == "cookie":
         return True, ""
-    if platform not in {"tiktok", "youtube", "threads", "twitter", "reddit", "facebook", "instagram"}:
+    if platform not in {"tiktok", "youtube", "threads", "twitter", "facebook", "instagram"}:
         return True, ""
     # Credential aliases/env indirection are resolved by individual publishers.
     if not config.get("accessToken"):

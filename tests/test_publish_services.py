@@ -81,7 +81,6 @@ def test_selector_largest_variant_and_full_public_url():
              _video(4, metadata={"role": "video", "max_duration_seconds": 140})]
     assert services._select_videos_for_platform(items, "instagram") == [items[2]]
     assert services._select_videos_for_platform(items, "twitter") == [items[3]]
-    assert services._select_videos_for_platform(items[:2], "reddit") == [items[1]]
 
 
 def test_context_artifacts_are_never_published_and_tiktok_keeps_raw():

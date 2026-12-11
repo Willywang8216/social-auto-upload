@@ -70,8 +70,6 @@ PUBLIC_PATHS: frozenset[str] = frozenset({
     "/socialupload-app-icon.png",
     "/oauth/tiktok/callback",
     "/oauth/tiktok/callback/",
-    "/oauth/reddit/callback",
-    "/oauth/reddit/callback/",
     "/oauth/youtube/callback",
     "/oauth/youtube/callback/",
     "/oauth/meta/callback",

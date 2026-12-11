@@ -80,92 +80,9 @@ class _RecordingSession:
 # 1. Reddit RATELIMIT errors are retryable
 # --------------------------------------------------------------------------- #
 
-def test_reddit_ratelimit_error_is_retryable():
-    """Reddit RATELIMIT errors should be retryable with backoff."""
-    session = _RecordingSession([
-        _FakeResponse({"access_token": "reddit-token"}),
-        _FakeResponse({
-            "json": {
-                "errors": [["RATELIMIT", "You are doing this too much. Please wait 5 minutes.", "ratelimit"]]
-            }
-        }),
-    ])
-    account = SimpleNamespace(
-        account_name="brand-main",
-        config={
-            "clientId": "cid",
-            "clientSecret": "secret",
-            "refreshToken": "refresh",
-            "subreddits": ["test"],
-        },
-    )
-    try:
-        prepared_publishers.publish_reddit_sync(
-            account,
-            {"message": "post"},
-            session=session,
-        )
-        assert False, "Should have raised PreparedPublishError"
-    except prepared_publishers.PreparedPublishError as exc:
-        assert exc.retryable is True, "RATELIMIT should be retryable"
-        assert "rate limit" in str(exc).lower()
 
 
-def test_reddit_permanent_errors_remain_non_retryable():
-    """Permanent Reddit errors (flair, banned) should remain non-retryable."""
-    for error in (
-        ["SUBMIT_VALIDATION_FLAIR_REQUIRED", "Your post must contain post flair.", "flair"],
-        ["SUBREDDIT_NOTALLOWED_BANNED", "This subreddit is banned", "sr"],
-    ):
-        session = _RecordingSession([
-            _FakeResponse({"access_token": "reddit-token"}),
-            _FakeResponse({"json": {"errors": [error]}}),
-        ])
-        account = SimpleNamespace(
-            account_name="brand-main",
-            config={"clientId": "cid", "clientSecret": "secret", "refreshToken": "refresh", "subreddits": ["suba"]},
-        )
-        try:
-            prepared_publishers.publish_reddit_sync(account, {"message": "post"}, session=session)
-            assert False, "Should have raised PreparedPublishError"
-        except prepared_publishers.PreparedPublishError as exc:
-            assert exc.retryable is False, f"{error[0]} should be non-retryable"
 
-
-# --------------------------------------------------------------------------- #
-# 2. Reddit empty subreddits array is non-retryable with actionable error
-# --------------------------------------------------------------------------- #
-
-def test_reddit_empty_subreddits_is_non_retryable_with_actionable_error():
-    """Empty subreddits should raise a clear, non-retryable error naming the account."""
-    account = SimpleNamespace(
-        account_name="brand-main",
-        config={
-            "clientId": "cid",
-            "clientSecret": "secret",
-            "refreshToken": "refresh",
-            "subreddits": [],
-        },
-    )
-    session = _RecordingSession([_FakeResponse({"access_token": "reddit-token"})])
-    try:
-        prepared_publishers.publish_reddit_sync(
-            account,
-            {"message": "post"},
-            session=session,
-        )
-        assert False, "Should have raised PreparedPublishError"
-    except prepared_publishers.PreparedPublishError as exc:
-        assert exc.retryable is False, "Empty subreddits should be non-retryable"
-        error_msg = str(exc)
-        assert "brand-main" in error_msg, "Error should name the account"
-        assert "subreddits" in error_msg.lower(), "Error should mention subreddits"
-        assert "config" in error_msg.lower(), "Error should mention config"
-
-
-# --------------------------------------------------------------------------- #
-# 3. TikTok empty title validation
-# --------------------------------------------------------------------------- #
 
 def test_tiktok_empty_title_raises_clear_error():
     """TikTok with empty message should raise a clear, non-retryable error."""
