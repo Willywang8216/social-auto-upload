@@ -358,6 +358,28 @@ def _check_inbox_health(inbox: Path, stale_min: float) -> list[str]:
     return []
 
 
+def _check_intake(conn: sqlite3.Connection, *, stale_hours: float = 48.0) -> list[str]:
+    """Intake is a producer too: silence for two days is a finding.
+
+    On 2026-12-11 the last campaign had been created three days earlier and
+    nothing noticed; the queue simply drained.
+    """
+    row = conn.execute("SELECT MAX(created_at) FROM campaigns").fetchone()
+    last = str(row[0] or "") if row else ""
+    if not last:
+        return []
+    try:
+        created = datetime.fromisoformat(last.replace("Z", "+00:00"))
+    except ValueError:
+        return []
+    if created.tzinfo is None:
+        created = created.replace(tzinfo=timezone.utc)
+    age_hours = (datetime.now(timezone.utc) - created).total_seconds() / 3600
+    if age_hours > stale_hours:
+        return [f"intake has created no campaign in {age_hours / 24:.1f} days (last {last})"]
+    return []
+
+
 def _publishing_problems(snapshot) -> dict[str, list[str]]:
     """Bounded alerts from the same delivery/eligibility metrics as the API."""
     problems: dict[str, list[str]] = {}
@@ -438,6 +460,9 @@ def collect_problems(db: Path, repo: Path, inbox: Path, *, overdue_min: int = 45
         routing = _check_routing(conn)
         if routing:
             problems["language-routing"] = routing
+        intake = _check_intake(conn)
+        if intake:
+            problems["intake"] = intake
         # The canary alerts on the credential transition itself; adding its
         # findings to `problems` would mail the same failure every 15 minutes.
         try:

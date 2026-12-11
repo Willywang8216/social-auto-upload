@@ -99,6 +99,22 @@ def test_expired_account_token_is_auth_failure(tmp_path):
     assert result["error_class"] == "auth"
 
 
+def test_probe_uses_the_writable_config_copy(tmp_path, monkeypatch):
+    from myUtils import rclone_config
+    cfg = _config(tmp_path)
+    writable = tmp_path / "writable.conf"
+    writable.write_text(cfg.read_text(encoding="utf-8"), encoding="utf-8")
+    monkeypatch.setattr(rclone_config, "writable_rclone_config", lambda *a, **k: str(writable))
+    seen = {}
+
+    def runner(command, timeout):
+        seen["config"] = command[command.index("--config") + 1]
+        return _result(0)
+
+    ch.probe_drive(cfg, "GDrive-test", runner=runner)
+    assert seen["config"] == str(writable)
+
+
 def test_sweep_throttles_itself(tmp_path):
     db = _db(tmp_path)
     cfg = _config(tmp_path)

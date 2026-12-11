@@ -96,6 +96,14 @@ def test_a_transient_probe_is_not_a_dependency_problem(tmp_path):
     assert [row["scope"] for row in snap["dependency_scopes"]] == ["rclone:dead"]
 
 
+def test_a_horizon_beyond_the_limit_is_a_problem(tmp_path):
+    path = _db(tmp_path)
+    _target(path, 30, hours_ago=-24 * 400)  # 400 days in the future
+    snap = publish_slo.snapshot(path, now=NOW)
+    assert snap["horizon_days"] >= 399
+    assert any("queue horizon" in item for item in publish_slo.problems(snap))
+
+
 def test_due_but_unclaimable_is_reported(tmp_path):
     path = _db(tmp_path)
     conn = sqlite3.connect(path)

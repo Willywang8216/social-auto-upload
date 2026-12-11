@@ -14,6 +14,7 @@ so "due but unclaimable" cannot drift away from what the worker would really cla
 from __future__ import annotations
 
 import json
+import os
 import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
@@ -24,6 +25,9 @@ __all__ = ["check", "problems", "snapshot"]
 DEFAULT_DB = Path(__file__).resolve().parent.parent / "db" / "database.db"
 WINDOW_HOURS = 6
 UNCLAIMABLE_GRACE = timedelta(hours=1)
+#: A pending target further out than this will outlive its media, credentials
+#: and platform limits. scripts/compact_queue.py enforces it.
+HORIZON_DAYS = int(os.environ.get("SAU_PUBLISH_HORIZON_DAYS", "90") or 90)
 
 
 def _iso(value: datetime) -> str:
@@ -109,6 +113,18 @@ def snapshot(db_path: Path | str = DEFAULT_DB, *, now: datetime | None = None) -
                 "WHERE status IN ('blocked','needs_review') GROUP BY 1 ORDER BY 2 DESC LIMIT 5"
             )
         }
+        horizon_row = conn.execute(
+            "SELECT MAX(schedule_at) FROM publish_job_targets WHERE status='pending'"
+        ).fetchone()
+        horizon_days = None
+        if horizon_row and horizon_row[0]:
+            try:
+                newest = datetime.fromisoformat(str(horizon_row[0]).replace("Z", "+00:00"))
+                if newest.tzinfo is None:
+                    newest = newest.replace(tzinfo=timezone.utc)
+                horizon_days = round((newest - now).total_seconds() / 86400, 1)
+            except ValueError:
+                horizon_days = None
         scopes: list[dict] = []
         try:
             scopes = [
@@ -145,6 +161,7 @@ def snapshot(db_path: Path | str = DEFAULT_DB, *, now: datetime | None = None) -
         "oldest_unclaimable": oldest,
         "oldest_unclaimable_hours": oldest_age_hours,
         "blocked_by_category": blocked,
+        "horizon_days": horizon_days,
         "dependency_scopes": scopes,
     }
 
@@ -164,6 +181,11 @@ def problems(snap: dict) -> list[str]:
         out.append(
             f"{snap['unclaimable']} due target(s) cannot be claimed; oldest from "
             f"{snap['oldest_unclaimable']} ({snap['oldest_unclaimable_hours']}h)"
+        )
+    if snap.get("horizon_days") and snap["horizon_days"] > HORIZON_DAYS:
+        out.append(
+            f"queue horizon is {snap['horizon_days']:.0f} days (limit {HORIZON_DAYS}); "
+            "run scripts/compact_queue.py"
         )
     for scope in snap.get("dependency_scopes", []):
         out.append(f"dependency scope {scope['status']}: {scope['reason']} ({str(scope['scope'])[:40]})")

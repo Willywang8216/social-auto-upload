@@ -35,6 +35,8 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Callable, Iterable
 
+from myUtils import rclone_config
+
 __all__ = [
     "classify_error",
     "ensure_schema",
@@ -220,10 +222,14 @@ def probe_drive(
 ) -> dict:
     """Probe one rclone remote with ``about``; never raises."""
     runner = runner or _run
-    command = [
-        "rclone", "--config", str(config_path), "about", f"{remote}:",
-        "--timeout", "15s", "--contimeout", "5s",
-    ]
+    # The mounted config usually sits in a directory the container cannot write
+    # (``/app``): rclone's token refresh writes a temp file *next to* the config
+    # and fails there. ``rclone_config`` hands us a writable copy in $HOME, the
+    # same path the media restore uses, so a probe never trips over that.
+    command = rclone_config.rclone_argv(
+        "about", f"{remote}:", "--timeout", "15s", "--contimeout", "5s",
+        config=str(config_path),
+    )
     try:
         completed = runner(command, timeout)
     except FileNotFoundError:
