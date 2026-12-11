@@ -1543,6 +1543,7 @@ class PublishWorker:
                 log.warning(f"Could not record asset receipt: {_scrub_secrets(str(exc))}")
         return transitioned
 
+    @classmethod
     def _publish_failure_deep_link(cls, job_id: int) -> str:
         """Build an in-app deep link for a permanently failed target's job.
 
