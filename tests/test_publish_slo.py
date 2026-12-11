@@ -104,6 +104,11 @@ def test_a_horizon_beyond_the_limit_is_a_problem(tmp_path):
     assert any("queue horizon" in item for item in publish_slo.problems(snap))
 
 
+def test_an_empty_calendar_is_not_an_outage(tmp_path):
+    path = _db(tmp_path)
+    assert publish_slo.problems(publish_slo.snapshot(path, now=NOW)) == []
+
+
 def test_due_but_unclaimable_is_reported(tmp_path):
     path = _db(tmp_path)
     conn = sqlite3.connect(path)

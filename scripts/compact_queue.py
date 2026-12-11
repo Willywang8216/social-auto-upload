@@ -63,9 +63,15 @@ def _connect(db_path: Path, *, read_only: bool) -> sqlite3.Connection:
     return conn
 
 
+#: Delivery states that mean a provider *may* have seen the post. ``failed`` is
+#: deliberately absent: a definitively failed delivery is not ambiguous, and
+#: treating it as evidence stranded eight stale 2028 targets as ``pending``.
+_EVIDENCE_STATES = {"awaiting_delivery", "submission_started", "unknown"}
+
+
 def _has_submission_evidence(checkpoint_json: object, delivery_state: object) -> bool:
     """Any hint that a provider may have seen this target makes it untouchable."""
-    if str(delivery_state or "").strip():
+    if str(delivery_state or "").strip().lower() in _EVIDENCE_STATES:
         return True
     try:
         data = json.loads(checkpoint_json or "{}")

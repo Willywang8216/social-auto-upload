@@ -175,8 +175,8 @@ def problems(snap: dict) -> list[str]:
             f"{snap['due']} target(s) due but nothing published in {WINDOW_HOURS}h"
             + (f"; largest blocked class: {top}" if top else "")
         )
-    if snap["published_24h"] == 0:
-        out.append("no successful publish in 24h")
+    if snap["published_24h"] == 0 and snap["due"]:
+        out.append("no successful publish in 24h although targets are due")
     if snap["unclaimable"] and (snap.get("oldest_unclaimable_hours") or 0) > UNCLAIMABLE_GRACE.total_seconds() / 3600:
         out.append(
             f"{snap['unclaimable']} due target(s) cannot be claimed; oldest from "
@@ -187,8 +187,11 @@ def problems(snap: dict) -> list[str]:
             f"queue horizon is {snap['horizon_days']:.0f} days (limit {HORIZON_DAYS}); "
             "run scripts/compact_queue.py"
         )
-    for scope in snap.get("dependency_scopes", []):
-        out.append(f"dependency scope {scope['status']}: {scope['reason']} ({str(scope['scope'])[:40]})")
+    # A dormant media object is only worth mentioning when work is waiting on it;
+    # otherwise the same three scopes would page every six hours forever.
+    if snap["due"]:
+        for scope in snap.get("dependency_scopes", [])[:1]:
+            out.append(f"dependency scope {scope['status']}: {scope['reason']} ({str(scope['scope'])[:40]})")
     return out[:6]
 
 
