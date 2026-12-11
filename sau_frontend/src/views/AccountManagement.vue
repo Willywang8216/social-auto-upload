@@ -546,12 +546,10 @@ import { metaApi } from '@/api/meta'
 import { threadsApi } from '@/api/threads'
 import { youtubeApi } from '@/api/youtube'
 import { twitterApi } from '@/api/twitter'
-import { redditApi } from '@/api/reddit'
 import { icons } from '@/utils/icons'
 import { getApiBaseUrl } from '@/utils/api-url'
 import {
   telegramFieldDefs,
-  redditFieldDefs,
   youtubeFieldDefs,
   facebookFieldDefs,
   instagramFieldDefs,
@@ -597,7 +595,6 @@ const OAUTH_PLATFORMS = ['tiktok', 'facebook', 'instagram', 'threads', 'youtube'
    creation time (especially for Telegram's multi-target chatIds). */
 const platformManualFieldDefs = {
   telegram: telegramFieldDefs,
-  reddit: redditFieldDefs,
   youtube: youtubeFieldDefs,
   facebook: facebookFieldDefs,
   instagram: instagramFieldDefs,
@@ -1139,7 +1136,7 @@ const doOAuthConnect = async () => {
 
     const payload = { accountId, accountName, profileId }
     const api = { tiktok: tiktokApi, facebook: metaApi, instagram: metaApi, threads: threadsApi,
-      youtube: youtubeApi, twitter: twitterApi, reddit: redditApi }[platform]
+      youtube: youtubeApi, twitter: twitterApi }[platform]
     if (!api) throw new Error('OAuth is not supported for this platform')
     // Open the popup BEFORE any await. window.open outside the click's
     // user-activation window is blocked by the browser, which turned every

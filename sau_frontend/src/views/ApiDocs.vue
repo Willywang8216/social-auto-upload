@@ -115,10 +115,10 @@ const sections = ref([
       { method: 'GET', path: '/profiles/:id/accounts', description: 'List accounts for profile' },
       { method: 'POST', path: '/profiles/:id/accounts', description: 'Add account to profile',
         params: [
-          { name: 'platform', type: 'string', desc: 'Platform name (tiktok, youtube, reddit, etc.)' },
+          { name: 'platform', type: 'string', desc: 'Platform name (tiktok, youtube, instagram, etc.)' },
           { name: 'account_name', type: 'string', desc: 'Account display name' },
           { name: 'auth_type', type: 'string', desc: 'Auth method: cookie, oauth, env, webhook, manual' },
-          { name: 'config', type: 'object', desc: 'Platform-specific config (subreddits, channel_id, etc.)' },
+          { name: 'config', type: 'object', desc: 'Platform-specific config (channel_id, page_id, etc.)' },
         ]
       },
     ]
@@ -322,43 +322,11 @@ const sections = ref([
     endpoints: [
       { method: 'POST', path: '/oauth/tiktok/start', description: 'Start TikTok OAuth flow' },
       { method: 'POST', path: '/oauth/youtube/start', description: 'Start YouTube OAuth flow' },
-      { method: 'POST', path: '/oauth/reddit/start', description: 'Start Reddit OAuth flow' },
       { method: 'POST', path: '/oauth/meta/start', description: 'Start Meta (FB/IG) OAuth flow' },
       { method: 'POST', path: '/oauth/threads/start', description: 'Start Threads OAuth flow' },
       { method: 'POST', path: '/oauth/twitter/start', description: 'Start Twitter/X OAuth flow' },
       { method: 'POST', path: '/oauth/patreon/start', description: 'Start Patreon OAuth flow' },
       { method: 'GET', path: '/admin/oauth/status', description: 'Check all OAuth statuses' },
-    ]
-  },
-  {
-    title: '🟠 Reddit Config',
-    open: false,
-    endpoints: [
-      { method: 'POST', path: '/profiles/:id/accounts', description: 'Create Reddit account with subreddits',
-        params: [
-          { name: 'platform', type: 'string', desc: '"reddit"' },
-          { name: 'account_name', type: 'string', desc: 'Account display name' },
-          { name: 'auth_type', type: 'string', desc: '"oauth" or "cookie"' },
-          { name: 'config.subreddits', type: 'array', desc: 'Array of subreddit names, e.g. ["videos", "funny"]' },
-          { name: 'config.redditAuthType', type: 'string', desc: '"api" (OAuth) or "cookie"' },
-          { name: 'config.clientIdEnv', type: 'string', desc: 'Env var name for Reddit client ID' },
-          { name: 'config.clientSecretEnv', type: 'string', desc: 'Env var name for Reddit client secret' },
-          { name: 'config.refreshTokenEnv', type: 'string', desc: 'Env var name for Reddit refresh token' },
-        ]
-      },
-      { method: 'POST', path: '/publish-center/submit', description: 'Publish to Reddit (subreddits override)',
-        params: [
-          { name: 'accountDrafts[id].subreddits', type: 'array', desc: 'Override subreddits per account, e.g. ["gaming", "videos"]' },
-          { name: 'accountDrafts[id].title', type: 'string', desc: 'Post title (max 300 chars)' },
-          { name: 'accountDrafts[id].message', type: 'string', desc: 'Post body text' },
-        ]
-      },
-      { method: 'POST', path: '/publish-center/submit', description: 'Publish to Telegram (multi-chat override)',
-        params: [
-          { name: 'accountDrafts[id].chatIds', type: 'array', desc: 'Override Telegram chat ids per account, e.g. ["@channel_a", "-100123456"]. Falls back to account.config.chatIds, then legacy config.chatId.' },
-          { name: 'accountDrafts[id].message', type: 'string', desc: 'Caption / body text (auto-splits at 1024 chars)' },
-        ]
-      },
     ]
   },
   {

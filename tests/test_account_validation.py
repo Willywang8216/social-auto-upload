@@ -20,14 +20,16 @@ from myUtils import profiles
 
 
 class AccountValidationTests(unittest.TestCase):
-    def test_reddit_requires_subreddits_and_oauth_material(self) -> None:
+    def test_reddit_is_retired(self) -> None:
+        # 2026-12-11: Reddit support was removed. An account row must be refused
+        # with an explanation rather than accepted and silently unschedulable.
         result = account_validation.validate_structured_account_config(
             platform=profiles.PLATFORM_REDDIT,
             auth_type='oauth',
             config={},
         )
         self.assertFalse(result.valid)
-        self.assertGreaterEqual(len(result.errors), 3)
+        self.assertTrue(any("retired" in error.lower() for error in result.errors), result.errors)
 
     def test_telegram_valid_config_passes(self) -> None:
         result = account_validation.validate_structured_account_config(

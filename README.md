@@ -1,7 +1,7 @@
 # social-auto-upload
 
 `social-auto-upload` 是一個強大的自動化工具，旨在幫助內容創作者和運營者高效地將影片內容一鍵發佈到多個國內外主流社交媒體平台。
-項目實現了對 `抖音`、`Bilibili`、`小紅書`、`快手`、`視頻號`、`百家號`、`TikTok`、`YouTube`、`Reddit`、`Twitter`、`Facebook`、`Instagram`、`Threads` 等平台的影片上傳、定時發佈等功能。
+項目實現了對 `抖音`、`Bilibili`、`小紅書`、`快手`、`視頻號`、`百家號`、`TikTok`、`YouTube`、`Twitter`、`Facebook`、`Instagram`、`Threads` 等平台的影片上傳、定時發佈等功能。
 結合各平台 `uploader` 模組，您可以輕鬆配置和擴展支援的平台，並通過範例腳本快速上手。
 
 ## 💎 贊助商
@@ -45,7 +45,6 @@
 | 百家號 | ✅ | ✅ | ❌ | — | ✅ | ❌ | — | 瀏覽器自動化 |
 | TikTok | ✅ | ✅ | ❌ | — | ✅ | ❌ | ✅ | Content Posting API，支援 Direct Post |
 | YouTube | ✅ | ✅ | ❌ | — | ❌ | ✅ | — | 瀏覽器自動化（Studio），支援播放清單/可見性 |
-| Reddit | ✅ | ✅ | — | — | ✅ | ❌ | ✅ | OAuth API，支援圖片/連結/文字發文 |
 | Twitter | ✅ | ✅ | — | — | ✅ | ❌ | ✅ | OAuth API |
 | Facebook | ✅ | ✅ | — | — | ✅ | ❌ | ✅ | Graph API，自動延長 token |
 | Instagram | ✅ | ✅ | ✅ | — | ✅ | ❌ | ✅ | Graph API，支援圖片/影片 |
@@ -100,10 +99,6 @@ uv sync --extra web
 sau douyin login --account <account_name>
 sau douyin upload-video --account <account_name> --file videos/demo.mp4 --title "標題"
 
-# Reddit
-sau reddit login --account <account_name>
-sau reddit check --account <account_name>
-
 # TikTok
 sau tiktok login --account <account_name>
 ```
@@ -138,7 +133,7 @@ SAU_MCP_TRANSPORT=http SAU_MCP_HOST=0.0.0.0 SAU_MCP_PORT=8765 sau-mcp
 
 1. 在 Web UI 至少綁定一個帳號（`/#/accounts` 點選平台並完成登入）。
    Cookie 平台（抖音、小紅書、快手、B 站、微信視頻號）需要瀏覽器登入；
-   OAuth 平台（TikTok、YouTube、Meta、Reddit、Threads、X）的 callback
+   OAuth 平台（TikTok、YouTube、Meta、Threads、X）的 callback
    也由 Flask 後端處理，所以第一次一定會經過 UI。
 2. 跑 `sau skill install`，把 `sau-mcp` 註冊到 Claude Desktop / Cursor /
    Claude Code（冪等，可重跑）。
@@ -216,14 +211,10 @@ curl -X POST https://socialupload.iamwillywang.com/publish-center/submit \
 
 > ✅ **已實作**：本人 MTProto 發布（PR #44）+ 發布目標選擇器（PR #49）+ 多 chatIds fan-out（PR #49）。更多詳見 [Backlog → Telegram 多目標發佈與訂閱管理](#telegram-多目標發佈與訂閱管理)。
 
-### Reddit
+### Reddit（已退役）
 
-Reddit 支援兩種認證模式：
-
-- **OAuth API**（推薦）：使用 Reddit 官方 API，透過 OAuth 2.0 授權。支援自動 token 刷新。
-- **Cookie 模式**：使用瀏覽器 cookie，透過代理伺服器繞過 IP 封鎖。
-
-Reddit 封鎖資料中心 IP，需要使用住宅代理或 SSH 隧道。OAuth API 模式不需要代理。
+Reddit 支援已於 2026-12-11 移除：平台登錄、帳號驗證、OAuth 入口與上傳器都已刪除，
+既有 Reddit 貼文與排程資料也已清除。以下歷史紀錄僅供回溯。
 
 ### TikTok
 
@@ -255,7 +246,6 @@ TikTok 使用 Content Posting API：
 | Threads | 500 | 8 MB | 1 GB | 300 秒 | 2–20 | 混合 |
 | TikTok | 4,000 App / **2,200 API** | 20 MB | 4 GB API | 600 秒 App / 3,600 秒 Web | 1–35 | 1 |
 | YouTube | 標題 100 / 說明 5,000 | 縮圖 2 MB | 256 GB 或 12 小時 | 43,200 秒（已驗證） | — | 1 |
-| Reddit | 標題 300 / 內文 40,000 | 20 MB | 1 GB | 900 秒 | 20 | 1 |
 | Telegram | 4,096 文字 / 1,024 說明 | — | 2 GB 免費 / 4 GB Premium | 無硬性 | 10 | 10 |
 | LinkedIn | 3,000 | ~5–10 MB | 5 GB | 900 秒桌機 / 600 秒行動 | 20 | 1 |
 | Pinterest | 標題 100 / 說明 800 | 20 MB | 2 GB | 300 秒（廣告 900 秒） | 20（Idea Pin） | 1 |

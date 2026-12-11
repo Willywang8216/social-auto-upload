@@ -625,36 +625,6 @@ class CampaignApiTests(unittest.TestCase):
         self.assertEqual(body['refreshed'], 1)
         self.assertEqual(body['results'][0]['status'], 'refreshed')
 
-    def test_refresh_reddit_token_updates_structured_account(self) -> None:
-        profile_response = self.client.post('/profiles', json={'name': 'Reddit Brand'})
-        profile_id = profile_response.get_json()['data']['id']
-        account_response = self.client.post(
-            f'/profiles/{profile_id}/accounts',
-            json={
-                'platform': 'reddit',
-                'accountName': 'brand-reddit',
-                'authType': 'oauth',
-                'config': {
-                    'clientIdEnv': 'REDDIT_CLIENT_ID',
-                    'clientSecretEnv': 'REDDIT_CLIENT_SECRET',
-                    'refreshTokenEnv': 'REDDIT_REFRESH_TOKEN',
-                    'subreddits': ['suba'],
-                },
-            },
-        )
-        account_id = account_response.get_json()['data']['id']
-        with patch.object(self.sau_backend.prepared_publishers, 'refresh_reddit_access_token', return_value={
-            'access_token': 'reddit-token',
-            'expires_in': 3600,
-            'scope': 'submit identity read',
-            'me': {'name': 'reddit-user'},
-        }):
-            response = self.client.post(f'/accounts/{account_id}/refresh-token')
-        self.assertEqual(response.status_code, 200)
-        config = self._stored_config(account_id)
-        self.assertEqual(config['accessToken'], 'reddit-token')
-        self.assertEqual(config['redditUserName'], 'reddit-user')
-        self.assertTrue(config['lastManualRefreshAt'])
 
     def test_refresh_youtube_token_updates_structured_account(self) -> None:
         profile_response = self.client.post('/profiles', json={'name': 'YouTube Brand'})
@@ -851,51 +821,6 @@ class CampaignApiTests(unittest.TestCase):
         self.assertEqual(body['failed'], 0)
         self.assertEqual(len(body['accounts']), 2)
 
-    def test_batch_refresh_tokens_returns_summary_and_updated_accounts(self) -> None:
-        profile_response = self.client.post('/profiles', json={'name': 'Ops Brand'})
-        profile_id = profile_response.get_json()['data']['id']
-        reddit_response = self.client.post(
-            f'/profiles/{profile_id}/accounts',
-            json={
-                'platform': 'reddit',
-                'accountName': 'brand-reddit',
-                'authType': 'oauth',
-                'config': {
-                    'clientIdEnv': 'REDDIT_CLIENT_ID',
-                    'clientSecretEnv': 'REDDIT_CLIENT_SECRET',
-                    'refreshTokenEnv': 'REDDIT_REFRESH_TOKEN',
-                    'subreddits': ['suba'],
-                },
-            },
-        )
-        youtube_response = self.client.post(
-            f'/profiles/{profile_id}/accounts',
-            json={
-                'platform': 'youtube',
-                'accountName': 'brand-youtube',
-                'authType': 'oauth',
-                'config': {
-                    'channelId': 'UC123',
-                    'clientIdEnv': 'YT_CLIENT_ID',
-                    'clientSecretEnv': 'YT_CLIENT_SECRET',
-                    'refreshTokenEnv': 'YT_REFRESH_TOKEN',
-                },
-            },
-        )
-        reddit_id = reddit_response.get_json()['data']['id']
-        youtube_id = youtube_response.get_json()['data']['id']
-        with patch.object(self.sau_backend.prepared_publishers, 'refresh_reddit_access_token', return_value={
-            'access_token': 'reddit-token', 'expires_in': 3600, 'scope': 'submit identity read', 'me': {'name': 'reddit-user'}
-        }), patch.object(self.sau_backend.prepared_publishers, 'refresh_youtube_access_token', return_value={
-            'access_token': 'yt-token', 'expires_in': 3600, 'channel': {'items': [{'snippet': {'title': 'Demo Channel'}}]}
-        }):
-            response = self.client.post('/accounts/batch/refresh-tokens', json={'accountIds': [reddit_id, youtube_id]})
-        self.assertEqual(response.status_code, 200)
-        body = response.get_json()['data']
-        self.assertEqual(body['operation'], 'refresh')
-        self.assertEqual(body['succeeded'], 2)
-        self.assertEqual(body['failed'], 0)
-        self.assertEqual(len(body['accounts']), 2)
 
     def test_check_connection_writes_account_event_and_events_endpoint_lists_it(self) -> None:
         profile_response = self.client.post('/profiles', json={'name': 'Meta Brand'})
@@ -919,90 +844,7 @@ class CampaignApiTests(unittest.TestCase):
         self.assertEqual(events[0]['action'], 'check_connection')
         self.assertEqual(events[0]['status'], 'ok')
 
-    def test_health_summary_reports_recent_events(self) -> None:
-        profile_response = self.client.post('/profiles', json={'name': 'Ops Brand'})
-        profile_id = profile_response.get_json()['data']['id']
-        account_response = self.client.post(
-            f'/profiles/{profile_id}/accounts',
-            json={
-                'platform': 'reddit',
-                'accountName': 'brand-reddit',
-                'authType': 'oauth',
-                'config': {
-                    'clientIdEnv': 'REDDIT_CLIENT_ID',
-                    'clientSecretEnv': 'REDDIT_CLIENT_SECRET',
-                    'refreshTokenEnv': 'REDDIT_REFRESH_TOKEN',
-                    'subreddits': ['suba'],
-                },
-            },
-        )
-        account_id = account_response.get_json()['data']['id']
-        with patch.object(self.sau_backend.prepared_publishers, 'refresh_reddit_access_token', return_value={
-            'access_token': 'reddit-token', 'expires_in': 3600, 'scope': 'submit identity read', 'me': {'name': 'reddit-user'}
-        }):
-            self.client.post(f'/accounts/{account_id}/refresh-token')
-        response = self.client.get('/accounts/health-summary')
-        self.assertEqual(response.status_code, 200)
-        body = response.get_json()['data']
-        self.assertGreaterEqual(body['total'], 1)
-        self.assertGreaterEqual(body['recentEventTotals']['total'], 1)
-        self.assertIn('reddit', body['byPlatform'])
 
-    def test_accounts_maintenance_run_refreshes_multiple_platforms(self) -> None:
-        profile_response = self.client.post('/profiles', json={'name': 'Ops Brand'})
-        profile_id = profile_response.get_json()['data']['id']
-        tiktok_response = self.client.post(
-            f'/profiles/{profile_id}/accounts',
-            json={
-                'platform': 'tiktok',
-                'accountName': 'brand-tiktok',
-                'authType': 'oauth',
-                'config': {
-                    'accessToken': 'old-token',
-                    'refreshToken': 'refresh-token',
-                    'accessTokenExpiresAt': '2000-01-01T00:00:00+00:00',
-                    'publishMode': 'direct',
-                },
-            },
-        )
-        reddit_response = self.client.post(
-            f'/profiles/{profile_id}/accounts',
-            json={
-                'platform': 'reddit',
-                'accountName': 'brand-reddit',
-                'authType': 'oauth',
-                'config': {
-                    'clientIdEnv': 'REDDIT_CLIENT_ID',
-                    'clientSecretEnv': 'REDDIT_CLIENT_SECRET',
-                    'refreshTokenEnv': 'REDDIT_REFRESH_TOKEN',
-                    'subreddits': ['suba'],
-                    'accessTokenExpiresAt': '2000-01-01T00:00:00+00:00',
-                },
-            },
-        )
-        tiktok_id = tiktok_response.get_json()['data']['id']
-        reddit_id = reddit_response.get_json()['data']['id']
-        with patch.object(self.sau_backend.tiktok_auth, 'refresh_access_token', return_value={
-            'access_token': 'fresh-token',
-            'refresh_token': 'fresh-refresh',
-            'expires_in': 3600,
-            'scope': 'user.info.basic,video.upload,video.publish',
-            'open_id': 'open-xyz',
-        }), patch.object(self.sau_backend.tiktok_auth, 'fetch_user_info', return_value={
-            'data': {'user': {'display_name': 'TikTok Demo', 'avatar_url': 'https://example.com/avatar.jpg'}}
-        }), patch.object(self.sau_backend.prepared_publishers, 'refresh_reddit_access_token', return_value={
-            'access_token': 'reddit-token', 'expires_in': 3600, 'scope': 'submit identity read', 'me': {'name': 'reddit-user'}
-        }):
-            response = self.client.post('/accounts/maintenance/run', json={
-                'accountIds': [tiktok_id, reddit_id],
-                'platforms': ['tiktok', 'reddit'],
-                'expiringWithinSeconds': 300,
-            })
-        self.assertEqual(response.status_code, 200)
-        body = response.get_json()['data']
-        self.assertEqual(body['refreshed'], 2)
-        self.assertEqual(body['stale'], 2)
-        self.assertEqual(body['mode'], 'auto')
 
     def test_accounts_maintenance_status_reports_last_result(self) -> None:
         response = self.client.get('/accounts/maintenance/status')
@@ -1011,71 +853,7 @@ class CampaignApiTests(unittest.TestCase):
         self.assertIn('enabled', body)
         self.assertIn('lastResult', body)
 
-    def test_reddit_oauth_start_persists_request_and_returns_authorize_url(self) -> None:
-        profile_response = self.client.post('/profiles', json={'name': 'Reddit Brand'})
-        profile_id = profile_response.get_json()['data']['id']
-        account_response = self.client.post(
-            f'/profiles/{profile_id}/accounts',
-            json={
-                'platform': 'reddit',
-                'accountName': 'brand-reddit',
-                'authType': 'oauth',
-                'config': {
-                    'clientIdEnv': 'REDDIT_CLIENT_ID',
-                    'clientSecretEnv': 'REDDIT_CLIENT_SECRET',
-                    'subreddits': ['suba'],
-                },
-            },
-        )
-        account_id = account_response.get_json()['data']['id']
-        with patch.object(self.sau_backend.reddit_auth, 'build_authorize_url_from_env', return_value='https://www.reddit.com/api/v1/authorize?demo=1'):
-            response = self.client.post('/oauth/reddit/start', json={
-                'profileId': profile_id,
-                'accountId': account_id,
-                'accountName': 'brand-reddit',
-                'scopes': ['identity', 'submit', 'read'],
-            })
-        self.assertEqual(response.status_code, 200)
-        body = response.get_json()['data']
-        self.assertEqual(body['authorizeUrl'], 'https://www.reddit.com/api/v1/authorize?demo=1')
-        with closing(sqlite3.connect(self.db_path)) as conn, conn:
-            row = conn.execute('SELECT COUNT(*) FROM reddit_oauth_requests WHERE account_id = ?', (account_id,)).fetchone()
-        self.assertEqual(row[0], 1)
 
-    def test_reddit_oauth_callback_updates_structured_account(self) -> None:
-        profile_response = self.client.post('/profiles', json={'name': 'Reddit Brand'})
-        profile_id = profile_response.get_json()['data']['id']
-        account_response = self.client.post(
-            f'/profiles/{profile_id}/accounts',
-            json={
-                'platform': 'reddit',
-                'accountName': 'brand-reddit',
-                'authType': 'oauth',
-                'config': {
-                    'clientIdEnv': 'REDDIT_CLIENT_ID',
-                    'clientSecretEnv': 'REDDIT_CLIENT_SECRET',
-                    'subreddits': ['suba'],
-                },
-            },
-        )
-        account_id = account_response.get_json()['data']['id']
-        with closing(sqlite3.connect(self.db_path)) as conn, conn:
-            conn.execute(
-                'INSERT INTO reddit_oauth_requests (state_token, profile_id, account_id, account_name, redirect_uri, scopes_json, status) VALUES (?, ?, ?, ?, ?, ?, ?)',
-                ('reddit-state-1', profile_id, account_id, 'brand-reddit', 'https://up.iamwillywang.com/oauth/reddit/callback', '["identity", "submit", "read"]', 'started'),
-            )
-            conn.commit()
-        with patch.object(self.sau_backend.reddit_auth, 'exchange_code_for_token', return_value={
-            'access_token': 'reddit-access',
-            'refresh_token': 'reddit-refresh',
-            'expires_in': 3600,
-            'scope': 'identity submit read',
-        }), patch.object(self.sau_backend.reddit_auth, 'fetch_user_info', return_value={'name': 'reddit-user'}):
-            response = self.client.get('/oauth/reddit/callback?state=reddit-state-1&code=demo-code')
-        self.assertEqual(response.status_code, 200)
-        account = self.client.get(f'/profiles/{profile_id}/accounts').get_json()['data'][0]
-        self.assertEqual(self._stored_config(account['id'])['refreshToken'], 'reddit-refresh')
-        self.assertEqual(account['config']['redditUserName'], 'reddit-user')
 
     def test_validate_account_config_allows_youtube_oauth_without_channel_id(self) -> None:
         response = self.client.post(
@@ -1390,35 +1168,6 @@ class CampaignApiTests(unittest.TestCase):
         self.assertEqual(body['refreshed'], 1)
         self.assertEqual(body['accounts'][0]['config']['threadsUserName'], 'threads-user-2')
 
-    def test_oauth_status_reports_reddit_request_and_events(self) -> None:
-        profile_response = self.client.post('/profiles', json={'name': 'Reddit Brand'})
-        profile_id = profile_response.get_json()['data']['id']
-        account_response = self.client.post(
-            f'/profiles/{profile_id}/accounts',
-            json={
-                'platform': 'reddit',
-                'accountName': 'brand-reddit',
-                'authType': 'oauth',
-                'config': {'clientIdEnv': 'REDDIT_CLIENT_ID', 'clientSecretEnv': 'REDDIT_CLIENT_SECRET', 'subreddits': ['suba']},
-            },
-        )
-        account_id = account_response.get_json()['data']['id']
-        with closing(sqlite3.connect(self.db_path)) as conn, conn:
-            conn.execute(
-                'INSERT INTO reddit_oauth_requests (state_token, profile_id, account_id, account_name, redirect_uri, scopes_json, status) VALUES (?, ?, ?, ?, ?, ?, ?)',
-                ('reddit-state-2', profile_id, account_id, 'brand-reddit', 'https://up.iamwillywang.com/oauth/reddit/callback', '["identity", "submit"]', 'started'),
-            )
-            conn.commit()
-        with patch.object(self.sau_backend.prepared_publishers, 'refresh_reddit_access_token', return_value={
-            'access_token': 'reddit-token', 'expires_in': 3600, 'scope': 'submit identity read', 'me': {'name': 'reddit-user'}
-        }):
-            self.client.post(f'/accounts/{account_id}/refresh-token')
-        response = self.client.get(f'/admin/oauth/status?platform=reddit&accountId={account_id}')
-        self.assertEqual(response.status_code, 200)
-        body = response.get_json()['data']
-        self.assertEqual(body['platform'], 'reddit')
-        self.assertEqual(body['lastRequest']['state'], 'reddit-state-2')
-        self.assertTrue(body['recentEvents'])
 
     def test_oauth_status_reports_threads_request_and_events(self) -> None:
         profile_response = self.client.post('/profiles', json={'name': 'Threads Brand'})

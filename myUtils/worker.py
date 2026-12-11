@@ -3263,7 +3263,6 @@ PREPARED_PUBLISHER_REGISTRY: dict[str, Callable[..., Awaitable[None]]] = {
     "twitter": _publish_prepared_twitter,
     "facebook": _publish_prepared_facebook,
     "instagram": _publish_prepared_instagram,
-    "reddit": _publish_prepared_reddit,
     "telegram": _publish_prepared_telegram,
     "youtube": _publish_prepared_youtube,
     "tiktok": _publish_prepared_tiktok,

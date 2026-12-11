@@ -54,13 +54,6 @@ const PROFILE_PLATFORM_METADATA = [
   },
   {
     accountType: null,
-    publishSlug: 'reddit',
-    label: 'Reddit',
-    tagType: 'warning',
-    aliases: ['reddit']
-  },
-  {
-    accountType: null,
     publishSlug: 'telegram',
     label: 'Telegram',
     tagType: 'info',

@@ -106,27 +106,9 @@ def validate_structured_account_config(
                 errors.append("Patreon 帳號需要 cookiePath 或 OAuth accessToken")
 
     if platform == profiles.PLATFORM_REDDIT:
-        reddit_auth_type = str(config.get("redditAuthType") or "api").strip().lower()
-        if reddit_auth_type == "cookie":
-            if not _present(config.get("subreddits")):
-                warnings.append("Reddit 尚未設定 subreddits；儲存後可在編輯頁面中新增")
-            if not cookie_path:
-                warnings.append("未指定 cookiePath；後端會自動產生預設路徑")
-        else:
-            if not _present(config.get("subreddits")):
-                errors.append("Reddit 帳號需要至少一個 subreddit")
-            has_client_id = _present(_config_value(config, "clientId"))
-            has_client_secret = _present(_config_value(config, "clientSecret"))
-            has_refresh_token = _present(_config_value(config, "refreshToken"))
-            if not has_refresh_token:
-                if auth_type == 'oauth':
-                    warnings.append("Reddit refreshToken 可在 OAuth Connect 完成後自動回填")
-                else:
-                    errors.append("Reddit 帳號缺少 refreshToken 或 refreshTokenEnv")
-            if not has_client_id:
-                errors.append("Reddit 帳號缺少 clientId 或 clientIdEnv")
-            if not has_client_secret:
-                errors.append("Reddit 帳號缺少 clientSecret 或 clientSecretEnv")
+        # Retired 2026-12-11: Reddit support was removed, so an account row for it
+        # would silently accept work it can never publish.
+        errors.append("Reddit support has been retired; choose another platform")
 
     if platform == profiles.PLATFORM_TELEGRAM:
         from myUtils.prepared_publishers import _telegram_chat_id_list, _telegram_is_mtproto
@@ -285,14 +267,6 @@ def validate_structured_account_config(
         try:
             if platform == profiles.PLATFORM_TELEGRAM:
                 metadata["telegram"] = prepared_publishers.validate_telegram_config_live(config, session=session)
-            elif platform == profiles.PLATFORM_REDDIT:
-                reddit_auth_type = str(config.get("redditAuthType") or "api").strip().lower()
-                if reddit_auth_type == "cookie":
-                    warnings.append("Reddit cookie 模式不支援 live API 驗證，請確認 cookie 檔案有效")
-                elif _present(_config_value(config, 'refreshToken')):
-                    metadata["reddit"] = prepared_publishers.validate_reddit_config_live(config, session=session)
-                else:
-                    warnings.append('Reddit live 驗證已略過，等待 OAuth Connect 自動填入 refreshToken')
             elif platform == profiles.PLATFORM_YOUTUBE:
                 if _present(config.get('channelId')):
                     metadata["youtube"] = prepared_publishers.validate_youtube_config_live(config, session=session)

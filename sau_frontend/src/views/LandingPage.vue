@@ -46,7 +46,6 @@
             <span class="platform-chip">Instagram</span>
             <span class="platform-chip">Facebook</span>
             <span class="platform-chip">Threads</span>
-            <span class="platform-chip">Reddit</span>
             <span class="platform-chip">X / Twitter</span>
             <span class="platform-chip">Bilibili</span>
             <span class="platform-chip">Douyin</span>
@@ -80,7 +79,7 @@
               <h3>Multi-Platform Publishing</h3>
               <p>
                 Upload once, publish everywhere. Support for TikTok, YouTube, Instagram,
-                Facebook, Threads, Reddit, X, Bilibili, Douyin, Xiaohongshu, Kuaishou,
+                Facebook, Threads, X, Bilibili, Douyin, Xiaohongshu, Kuaishou,
                 Telegram, Discord, Bluesky, and more — across your full brand matrix
                 (each persona can fan a post out to its own channels, groups &amp; feeds).
               </p>
@@ -376,7 +375,7 @@ curl /api/campaigns/1/export/csv -o export.csv</pre>
               WeChat Channel) need a real browser to harvest the session &mdash;
               visit <a href="#/accounts">Accounts</a>, click a platform, and
               finish the login flow. OAuth platforms (TikTok, YouTube, Meta,
-              Reddit, Threads, X) start their callback from the UI as well.
+              Threads, X) start their callback from the UI as well.
             </li>
             <li>
               <strong>Run <code>sau skill install</code>.</strong> This writes
@@ -594,12 +593,6 @@ const platforms = [
     badge: 'Meta API',
     desc: 'Text and media posts to Threads with reply management and engagement tracking.',
     capabilities: ['Text Posts', 'Media Posts', 'Reply Management', 'Engagement Tracking']
-  },
-  {
-    name: 'Reddit',
-    badge: 'OAuth',
-    desc: 'Video and media posts to subreddits with flair selection and scheduled posting.',
-    capabilities: ['Video Posts', 'Subreddit Targeting', 'Flairs', 'Scheduling', 'Comment Replies']
   },
   {
     name: 'X / Twitter',
