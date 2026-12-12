@@ -160,8 +160,10 @@ def _read_command(command: list[str], *, runner, connect_timeout: float,
         "--retries", "1", "--low-level-retries", "1",
         # Drive path resolution can issue several API reads for one exact key.
         # Pace the SAME selected client; do not add retries or rotate credentials.
+        # burst 0 pinned the Drive pacer to zero API calls per window, so every
+        # read came back rateLimitExceeded ("source doesn't exist"). tpslimit
+        # already paces this to 1 request/second.
         "--tpslimit", "1", "--tpslimit-burst", "1", "--drive-pacer-min-sleep", "2s",
-        "--drive-pacer-burst", "0",
     ]
     return runner(command, capture_output=True, text=True, timeout=total_deadline)
 

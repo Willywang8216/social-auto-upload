@@ -200,7 +200,9 @@ class RclonePacedReadTests(unittest.TestCase):
                             ("--tpslimit-burst", "1"), ("--drive-pacer-min-sleep", "2s")):
             self.assertEqual(command[command.index(flag) + 1], value)
         self.assertNotIn("--drive-client-id", command)
-        self.assertEqual(command[command.index("--drive-pacer-burst") + 1], "0")
+        # A pinned burst of 0 makes the Drive pacer refuse every read
+        # (rateLimitExceeded surfaces as "source doesn't exist").
+        self.assertNotIn("--drive-pacer-burst", command)
         self.assertEqual(command[command.index("--timeout") + 1], "20s")
         self.assertEqual(result["remote_checksum"], {"algorithm": "sha256", "value": "a" * 64})
 
@@ -249,4 +251,4 @@ def test_explicit_paced_stat_budget_is_still_hard_bounded():
     command, options = calls[0]
     assert options["timeout"] == 45
     assert command[command.index("--timeout") + 1] == "40s"
-    assert command[command.index("--drive-pacer-burst") + 1] == "0"
+    assert "--drive-pacer-burst" not in command
