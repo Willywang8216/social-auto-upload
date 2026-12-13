@@ -168,6 +168,8 @@ def derive_campaign_status(conn: sqlite3.Connection, campaign_id: int) -> str:
         return "draft"
     if states == {"published"}:
         return "published"
+    if states <= {"published", "cancelled"} and "published" in states:
+        return "published"
     if states & {"queued", "pending", "running", "retrying", "awaiting_delivery"}:
         return "publishing"
     if states == {"cancelled"}:

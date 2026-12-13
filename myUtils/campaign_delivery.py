@@ -25,6 +25,17 @@ def sync_campaign_delivery(conn, campaign_id: int) -> None:
             (campaign_id,),
         )
         return
+    # A campaign whose posts are all terminal - some published, the rest cancelled -
+    # is delivered, not ambiguous. Nothing can run again, and leaving it in
+    # needs_review made every close-out reappear on the next projection pass.
+    if states <= {"published", "cancelled"} and "published" in states:
+        cancelled = sum(1 for post in posts if post[0] == "cancelled")
+        conn.execute(
+            "UPDATE campaigns SET status='published', published_at=COALESCE(published_at, "
+            "strftime('%Y-%m-%dT%H:%M:%S','now')), last_error=? WHERE id=?",
+            ("partially delivered: %d of %d posts cancelled" % (cancelled, len(posts)), campaign_id),
+        )
+        return
     if states & {"queued", "pending", "running", "retrying", "awaiting_delivery"}:
         status = "publishing"
     elif states == {"cancelled"}:
