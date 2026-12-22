@@ -380,6 +380,39 @@ def _check_intake(conn: sqlite3.Connection, *, stale_hours: float = 48.0) -> lis
     return []
 
 
+def _check_runway(conn: sqlite3.Connection, *, min_days: float = 7.0,
+                  rate_window_days: float = 90.0) -> list[str]:
+    """Days of supply: queued targets divided by the sustained publish rate.
+
+    `_check_intake` answers "has anything new arrived?". This answers "how long
+    can we keep publishing?", which is the question that actually matters once a
+    backlog has been drained. 2026-12-22: 156 queued at 25.9/day = 6.0 days.
+
+    An empty queue is reported by `_check_intake`, not here.
+    """
+    pending = conn.execute(
+        "SELECT COUNT(*) FROM publish_job_targets WHERE status IN ('pending','retrying')"
+    ).fetchone()[0]
+    if not pending:
+        return []
+    window = max(float(rate_window_days), 1.0)
+    published = conn.execute(
+        "SELECT COUNT(*) FROM publish_job_targets WHERE status='succeeded' "
+        "AND julianday(finished_at) >= julianday('now') - ?", (window,)
+    ).fetchone()[0]
+    if not published:
+        # No measurable rate: "days of supply" is undefined, and a stalled
+        # pipeline is already reported by _check_intake. Inventing a floor here
+        # would report a runway for a brand-new or idle installation.
+        return []
+    rate = published / window
+    days = pending / rate
+    if days < float(min_days):
+        return [f"runway {days:.1f} days: {pending} queued at {rate:.1f}/day "
+                f"(threshold {float(min_days):.0f} days)"]
+    return []
+
+
 def _publishing_problems(snapshot) -> dict[str, list[str]]:
     """Bounded alerts from the same delivery/eligibility metrics as the API."""
     problems: dict[str, list[str]] = {}
@@ -463,6 +496,9 @@ def collect_problems(db: Path, repo: Path, inbox: Path, *, overdue_min: int = 45
         intake = _check_intake(conn)
         if intake:
             problems["intake"] = intake
+        runway = _check_runway(conn)
+        if runway:
+            problems["runway"] = runway
         # The canary alerts on the credential transition itself; adding its
         # findings to `problems` would mail the same failure every 15 minutes.
         try:
