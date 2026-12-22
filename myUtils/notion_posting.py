@@ -14,6 +14,7 @@ and the transport stays swappable (see ``tools/notion/accessors.py``).
 from __future__ import annotations
 
 from dataclasses import dataclass
+import os
 from datetime import datetime, timedelta, timezone
 
 from myUtils import notion_ordering
@@ -107,6 +108,11 @@ def select_rows_to_schedule(
             accounts.append(account_id)
     offset_of = {account_id: idx for idx, account_id in enumerate(accounts)}
 
+    # Admission control: never place a slot the horizon sweep would later cancel.
+    # 558 targets were queued beyond this horizon in 2026 and cancelled in December.
+    horizon_days = int(os.environ.get("SAU_PUBLISH_HORIZON_DAYS", "90") or 90)
+    last_day = now_dt.date() + timedelta(days=horizon_days)
+
     slots: list[Slot] = []
     for row in rows:
         brand = resolve_brand(row)
@@ -119,6 +125,11 @@ def select_rows_to_schedule(
         taken = booked.setdefault(account_id, set())
         day = now_dt.date()
         while True:
+            if day > last_day:
+                raise ValueError(
+                    f"queue horizon is {horizon_days} days: no free slot on or before "
+                    f"{last_day.isoformat()} for page {row.get('page_id')!r} (account {account_id}). "
+                    "Refusing to enqueue a schedule the horizon sweep would later cancel.")
             candidate = datetime(day.year, day.month, day.day, int(hour_utc), 0, 0) + timedelta(minutes=offset)
             if candidate > now_dt and day.isoformat() not in taken:
                 break
