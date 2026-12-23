@@ -358,11 +358,33 @@ def _check_inbox_health(inbox: Path, stale_min: float) -> list[str]:
     return []
 
 
-def _check_intake(conn: sqlite3.Connection, *, stale_hours: float = 48.0) -> list[str]:
-    """Intake is a producer too: silence for two days is a finding.
+def _inbox_backlog(inbox: Path) -> tuple[int, int] | None:
+    """(ready, pending) from the watcher's own health file, or None if unknown.
+
+    Intake cannot be called stalled when nothing was ever handed to it: an empty
+    inbox makes "no campaign created" the correct outcome, not a fault. On
+    2026-12-23 the watcher was healthy with ready=0 pending=0 while this check
+    mailed a pipeline fault every 12 hours.
+    """
+    try:
+        health = json.loads((inbox / ".watch-health.json").read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    try:
+        return int(health.get("ready") or 0), int(health.get("pending") or 0)
+    except (TypeError, ValueError):
+        return None
+
+
+def _check_intake(conn: sqlite3.Connection, inbox: Path, *, stale_hours: float = 48.0,
+                  idle_days: float = 30.0) -> list[str]:
+    """Intake is a producer too: silence is a finding only when there is input.
 
     On 2026-12-11 the last campaign had been created three days earlier and
-    nothing noticed; the queue simply drained.
+    nothing noticed; the queue simply drained. That is the case worth mailing:
+    material is waiting in the inbox and no campaign came out of it. An operator
+    who has uploaded nothing gets no page, and after a month of an empty inbox
+    one nudge says so without implying the code is broken.
     """
     row = conn.execute("SELECT MAX(created_at) FROM campaigns").fetchone()
     last = str(row[0] or "") if row else ""
@@ -375,8 +397,21 @@ def _check_intake(conn: sqlite3.Connection, *, stale_hours: float = 48.0) -> lis
     if created.tzinfo is None:
         created = created.replace(tzinfo=timezone.utc)
     age_hours = (datetime.now(timezone.utc) - created).total_seconds() / 3600
-    if age_hours > stale_hours:
-        return [f"intake has created no campaign in {age_hours / 24:.1f} days (last {last})"]
+    backlog = _inbox_backlog(inbox)
+    if backlog is None:
+        # No proof the inbox is empty, so keep the original unconditional rule.
+        if age_hours > stale_hours:
+            return [f"intake has created no campaign in {age_hours / 24:.1f} days (last {last})"]
+        return []
+    ready, pending = backlog
+    if ready or pending:
+        if age_hours > stale_hours:
+            return [f"intake has created no campaign in {age_hours / 24:.1f} days (last {last}) "
+                    f"while {ready + pending} inbox item(s) wait: ready={ready} pending={pending}"]
+        return []
+    if age_hours > float(idle_days) * 24:
+        return [f"inbox has been empty for {age_hours / 24:.1f} days (ready=0 pending=0): "
+                f"intake is idle, not failing; upload material to resume (last campaign {last})"]
     return []
 
 
@@ -493,7 +528,7 @@ def collect_problems(db: Path, repo: Path, inbox: Path, *, overdue_min: int = 45
         routing = _check_routing(conn)
         if routing:
             problems["language-routing"] = routing
-        intake = _check_intake(conn)
+        intake = _check_intake(conn, inbox)
         if intake:
             problems["intake"] = intake
         runway = _check_runway(conn)

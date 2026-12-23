@@ -385,6 +385,48 @@ curl -s -X DELETE -H "Authorization: Bearer $TOK" "$BASE/profiles/11"
           system_prompt='...', default_cta='...' WHERE id=<id>;
    ```
 
+### 重新授權（interactive OAuth）
+
+憑證過期（`dataAccessExpiresAt` 已過）或憑證欄位為 0 筆時，帳號會被標 `_needsReconnect`，
+`myUtils/pre_flight.py` 直接 fail-fast（非重試、不燒 retry）。修法只有一條：**重跑一次 OAuth**，
+沒有 API 可以代替。
+
+**關鍵事實：callback 是伺服器端落盤的**（`oauth_state.claim` → `finish` 寫 DB），
+所以把 `authorizeUrl` 直接貼到瀏覽器開就能完成，**不需要** SPA 的 popup。
+
+```bash
+TOK=<token from .env SAU_API_TOKENS, first entry>
+# facebook / instagram（provider 都是 meta）
+curl -s -X POST "http://127.0.0.1:5409/oauth/meta/start" \
+  -H "Authorization: Bearer $TOK" -H 'Content-Type: application/json' \
+  -d '{"accountId":58}'
+# threads
+curl -s -X POST "http://127.0.0.1:5409/oauth/threads/start" \
+  -H "Authorization: Bearer $TOK" -H 'Content-Type: application/json' \
+  -d '{"accountId":139}'
+```
+
+回傳 `{"authorizeUrl": "...", "state": "...", "callbackOrigin": "..."}`。
+`state` 的壽命是 `myUtils/oauth_state.py` 的 `OAUTH_TTL_SECONDS` = **15 分鐘**，逾時就重新產生一次。
+成功會看到白頁「Authorization saved. You can close this window.」；失敗是 400 並附原因。
+
+**兩個會卡住的情況（已驗過程式碼）**
+
+| 情況 | 現象 | 解法 |
+|---|---|---|
+| 該 FB 帳號管理多於一個粉專／IG | 轉到 `_render_meta_picker` 選擇頁；它只靠 `window.opener.postMessage` 回傳選擇，單獨開連結會顯示「Return to Accounts and restart authorization」 | 改用 SPA 的 Accounts 頁按重新授權 |
+| 解析到 0 個候選（IG 沒綁粉專等） | 400「Authorization was not saved」 | 先修好粉專／IG 的綁定關係 |
+
+授權完成後確認：
+
+```bash
+sqlite3 -readonly "$DB" \
+  "SELECT id,platform,account_name,json_extract(config_json,'$._needsReconnect') \
+   FROM accounts WHERE id IN (58,138,139);"
+```
+
+`_needsReconnect` 應為 NULL／消失，且 `config_json` 內有 `accessToken`。
+
 ### Cookie 路徑綁 profile slug
 
 `add_account` 用 `resolve_cookie_path(platform, profile.slug, account_name)` 決定 cookie 檔位置。

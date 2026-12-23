@@ -15,6 +15,7 @@ import sqlite3
 import tempfile
 import time
 import unittest
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
 
@@ -116,6 +117,42 @@ class CollectorTests(unittest.TestCase):
     def test_missing_heartbeat_file_is_reported(self):
         (self.inbox / ".watch-health.json").unlink()
         self.assertIn("inbox-watcher", self._collect())
+
+    def _campaign_days_ago(self, days: float) -> None:
+        created = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
+        with sqlite3.connect(self.db) as conn:
+            conn.execute(
+                "INSERT INTO campaigns (profile_id, media_group_id, status, created_at) "
+                "VALUES (1,1,'published',?)",
+                (created,),
+            )
+
+    def _health(self, **fields) -> None:
+        path = self.inbox / ".watch-health.json"
+        payload = json.loads(path.read_text(encoding="utf-8"))
+        payload.update(fields)
+        path.write_text(json.dumps(payload), encoding="utf-8")
+
+    def test_idle_empty_inbox_is_not_a_pipeline_fault(self):
+        # 2026-12-23: the watcher was healthy with ready=0 pending=0 and a
+        # campaign-age alert mailed a pipeline fault every 12 hours.
+        self._campaign_days_ago(20)
+        self._health(ready=0, pending=0)
+        self.assertNotIn("intake", self._collect())
+
+    def test_waiting_input_without_a_campaign_is_reported(self):
+        self._campaign_days_ago(3)
+        self._health(ready=2, pending=1)
+        problems = self._collect()
+        self.assertIn("intake", problems)
+        self.assertIn("3 inbox item(s) wait", problems["intake"][0])
+
+    def test_month_long_empty_inbox_gets_one_clear_nudge(self):
+        self._campaign_days_ago(40)
+        self._health(ready=0, pending=0)
+        problems = self._collect()
+        self.assertIn("intake", problems)
+        self.assertIn("idle, not failing", problems["intake"][0])
 
     def test_needs_review_campaign_is_reported(self):
         from datetime import datetime, timezone
