@@ -60,6 +60,15 @@ LIVE_TARGET_STATUSES = ("pending", "retrying", "running", "awaiting_delivery")
 #: job, so an unsubmitted "ready" row is never touched by this.
 REWRITABLE_POST_STATUSES = {"ready", "queued", "pending", "running", "retrying", "awaiting_delivery"}
 
+#: Attention states may be re-derived, but only to a proven terminal outcome.
+#: They were left untouched before, so a post whose target was cancelled
+#: out-of-band stayed ``blocked``/``needs_review`` forever; derive_campaign_status
+#: then pinned its campaign to ``needs_review`` and this planner reported
+#: "nothing to repair" -- a self-consistent wrong fixed point. 2026-12-23: 62
+#: such posts across 29 campaigns had to be repaired by hand.
+REATTENTION_POST_STATUSES = {"blocked", "needs_review"}
+POST_TERMINAL_FROM_ATTENTION = {"cancelled", "published", "failed"}
+
 
 def _connect(db_path: Path, *, read_only: bool) -> sqlite3.Connection:
     if read_only:
@@ -137,11 +146,24 @@ def derive_post_status(row: sqlite3.Row) -> tuple[str, str]:
 def plan_post_repairs(conn: sqlite3.Connection) -> list[dict]:
     changes: list[dict] = []
     for row in conn.execute(_POST_SQL):
-        if row["post_status"] not in REWRITABLE_POST_STATUSES:
+        current = row["post_status"]
+        if current not in REWRITABLE_POST_STATUSES | REATTENTION_POST_STATUSES:
             continue
         status, reason = derive_post_status(row)
-        if status == row["post_status"]:
+        if status == current:
             continue
+        if current in REATTENTION_POST_STATUSES:
+            # Only when the targets prove a terminal outcome, and never while an
+            # unresolved provider receipt exists: an uncertain outcome must not be
+            # relabelled as cancelled or published.
+            if status not in POST_TERMINAL_FROM_ATTENTION:
+                continue
+            if conn.execute(
+                "SELECT 1 FROM publish_job_targets t WHERE t.job_id = ? "
+                "AND json_extract(t.checkpoint_json, '$.provider_receipt') IS NOT NULL "
+                "LIMIT 1", (row["job_id"],)).fetchone() is not None:
+                continue
+            reason = reason + " (re-derived from an attention state)"
         changes.append({
             "kind": "post",
             "post_id": row["post_id"],
@@ -493,10 +515,15 @@ def apply_repairs(conn: sqlite3.Connection, *, journal_dir: Path, dry_run: bool)
             handle.write(json.dumps({"at": _now(), "action": "post", **change}) + "\n")
             if dry_run:
                 continue
+            # Move exactly the row the planner observed, so a concurrent
+            # transition is never clobbered and a post can only leave a state the
+            # planner is allowed to rewrite. The old hardcoded whitelist here made
+            # every attention-state repair a silent no-op: the plan said
+            # blocked -> cancelled while this UPDATE matched zero rows.
             cur = conn.execute(
                 "UPDATE campaign_posts SET status=?, updated_at=CURRENT_TIMESTAMP "
-                "WHERE id=? AND status IN ('ready','queued','pending','running','retrying','awaiting_delivery')",
-                (change["to"], change["post_id"]),
+                "WHERE id=? AND status=?",
+                (change["to"], change["post_id"], change["from"]),
             )
             applied["posts"] += cur.rowcount
 
