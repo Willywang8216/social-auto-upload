@@ -1,313 +1,545 @@
-# social-auto-upload
+# SAU — social-auto-upload（本機部署版）
 
-`social-auto-upload` 是一個強大的自動化工具，旨在幫助內容創作者和運營者高效地將影片內容一鍵發佈到多個國內外主流社交媒體平台。
-項目實現了對 `抖音`、`Bilibili`、`小紅書`、`快手`、`視頻號`、`百家號`、`TikTok`、`YouTube`、`Twitter`、`Facebook`、`Instagram`、`Threads` 等平台的影片上傳、定時發佈等功能。
-結合各平台 `uploader` 模組，您可以輕鬆配置和擴展支援的平台，並通過範例腳本快速上手。
-
-## 💎 贊助商
-
-<table width="100%">
- <tr>
-    <td width="25%" align="center" valign="middle">
-      <a href="https://chilltion.com/?ref=1y5k5k">
-        <img src="static/DolOffer.png" alt="DolOffer Sponsor" width="180">
-      </a>
-    </td>
-    <td width="75%" align="left" valign="middle">
-      感謝 <a href="https://doloffer.com/" target="_blank">DolOffer</a> 對本項目的支援！對於做內容矩陣、多平台分發和 AI 自動化運營的創作者來說，ChatGPT、Claude、YouTube Premium、Spotify、Apple Music、Notion、Office 等數位工具往往是長期成本。DolOffer 提供 AI、影片、音樂和效率工具相關的訂閱與充值服務，幫助用戶更低成本地配置常用數位產品。更多說明可查看 <a href="https://github.com/Doloffer-g/guide" target="_blank">DolOffer Guide</a>。使用優惠碼 <code>AI8888</code> 可額外享受 9 折優惠，具體價格和服務規則以官網為準。
-    </td>
-  </tr>
-</table>
+**這份 README 是給 AI agent 與維運者的操作手冊。** 上游開源專案的功能介紹留在文末
+[§12](#12-繼承自上游原始專案參考)。兩者衝突時，以本文為準。
 
 ---
 
-## 目錄
+## 0. 這台機器是什麼
 
-- [💡 功能特性](#功能特性)
-- [💾 安裝指南](#安裝指南)
-- [🏁 快速開始](#快速開始)
-- [🌐 支援平台](#支援平台)
-- [📖 詳細文件](#詳細文件)
-- [🐾 交流與支援](#交流與支援)
-- [🤝 貢獻指南](#貢獻指南)
-- [📜 許可證](#許可證)
-- [📋 Backlog（規劃中 / 未排程）](#backlog規劃中--未排程)
+| 項目 | 值 |
+|---|---|
+| 角色 | **單一操作者的生產系統**，不是多人 SaaS |
+| 主機 | `emailserver`（Oracle，`129.150.36.167`，SSH port `242`，user `will`） |
+| Repo | `/home/will/social-auto-upload`（`origin` = `Willywang8216/social-auto-upload`） |
+| 品牌 | **NW**（`en`）、**SW**（`en`）、**Teaching**（`zh-Hant`）、**Money Systems Lab**（`en`） |
+| 對外 | `https://socialupload.iamwillywang.com`；容器內 `127.0.0.1:5409` |
+| 資料庫 | **SQLite** `db/database.db`（bind mount 到 `/app/db`），Alembic head `0032_retire_reddit_traces` |
+| 執行容器 | `social-auto-upload`（web, gunicorn）、`social-auto-upload-worker`（publisher）、`sau-ops-watcher`（inbox） |
+| 內容來源 | **手動**：`GDrive-willywang8216:SAU-Inbox`（rclone）→ watcher → campaign → publish |
 
-## 功能特性
+**核心心智模型：** 這不是「按一下發文」的工具，是一條 **queue-based 的發布管線**：
+`campaign → publish_job → publish_job_target → claim/lease → 前置檢查 → provider → receipt`。
+管線唯一的真實來源是 SQLite 裡的 queue；`campaign_posts` 與 `campaigns` 只是它的投影。
 
-| 平台 | 登入/帳號準備 | 影片上傳 | 圖文上傳 | 長文 / Post | 定時發佈 | CLI | API 發佈 | 說明 |
-| --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| 抖音 | ✅ | ✅ | ✅ | — | ✅ | ✅ | — | 當前主線重構最完整 |
-| Bilibili | ✅ | ✅ | ❌ | — | ✅ | ✅ | — | 運行時自動準備 `biliup` |
-| 小紅書（瀏覽器版） | ✅ | ✅ | ✅ | — | ✅ | ✅ | — | 瀏覽器自動化，CLI/Skill 已接入 |
-| 快手 | ✅ | ✅ | ✅ | — | ✅ | ✅ | — | 瀏覽器自動化，CLI/Skill 初版已接入 |
-| 視頻號 | ✅ | ✅ | ❌ | — | ✅ | ❌ | — | 對應 `tencent_uploader` |
-| 百家號 | ✅ | ✅ | ❌ | — | ✅ | ❌ | — | 瀏覽器自動化 |
-| TikTok | ✅ | ✅ | ❌ | — | ✅ | ❌ | ✅ | Content Posting API，支援 Direct Post |
-| YouTube | ✅ | ✅ | ❌ | — | ❌ | ✅ | — | 瀏覽器自動化（Studio），支援播放清單/可見性 |
-| Twitter | ✅ | ✅ | — | — | ✅ | ❌ | ✅ | OAuth API |
-| Facebook | ✅ | ✅ | — | — | ✅ | ❌ | ✅ | Graph API，自動延長 token |
-| Instagram | ✅ | ✅ | ✅ | — | ✅ | ❌ | ✅ | Graph API，支援圖片/影片 |
-| Threads | ✅ | ✅ | — | — | ✅ | ❌ | ✅ | Threads API |
-| Medium | ✅ | — | — | ✅ | ❌ (草稿/立即) | ✅ | — | 瀏覽器自動化 |
-| Substack | ✅ | — | — | ✅ | ✅ (定時) | ✅ | — | 瀏覽�器自動化 |
-| Telegram | ✅ | — | — | ✅ | ✅ | ❌ | ✅ | 本人 MTProto（Telethon，api_id/hash/session）或 Bot API；單帳號多 `chatIds` fan-out，UI 列出可發群組/頻道勾選 |
-| Bluesky | ✅ | ✅ | — | ✅ | ✅ | ❌ | ✅ | AT Protocol；文字/圖片/影片（至 300MB），成人內容 self-label |
-| Sexualwill.com | — | — | — | ✅ | ✅ | ❌ | — | git-push MDX 到 `sexualwill_static` repo（NW/SW persona、en/zh 雙語）；後台以長文（700–1500 字）prompt + 600 字下限守門，杜絕「只有標題的空文章」 |
+---
 
-### Profile 模型（多帳號管理）
+## 1. 先讀這 10 條（agent 最常踩的坑）
 
-每個 **Profile** 代表一個人或品牌，可擁有多個 **Account**。同一個 Profile 可以在同一個平台上持有多個帳號。
+1. **工作目錄必須乾淨。** `git status --porcelain --untracked-files=all` 只要有一個未追蹤檔案，
+   release gate 和部署就**全部停止**，而且過去是靜默停止的。要忽略東西請寫
+   `.git/info/exclude`，**不要**改 `.gitignore`（那是 tracked 檔，改了就是 dirty）。
+2. **不要手動 `docker compose up`、不要手動 build/deploy。** 推 `main`，讓 gate 與 `ci-watch` 做。
+3. **任何會改資料庫內容的操作，先做快照**：`sqlite3 db/database.db ".backup backups/<dir>/x.db"`。
+4. **不要把 `pending` 當成「有東西可以發」。** 排程存在不代表媒體存在。2026-12-23 有 153 個
+   pending，**0 個**的媒體檔還在。
+5. **`sau_core/` 已凍結**（`docs/architecture/decision-20261222-strangler-freeze.md`）。
+   新行為請寫進既有擁有者模組，不要往 `sau_core` 加東西。
+6. **不要 VACUUM。** 每日 VACUUM 已退役；freelist 長期是 0.0%，跑它只是浪費鎖。
+7. **SQLite 是 `journal_mode=delete`。** 查詢請用 `sqlite3 -readonly` 或 `?mode=ro`，
+   不要留長交易，否則會鎖住生產寫入（會看到 `database is locked`）。
+8. **不要刪 `uploader/` 底下任何套件。** 即使某平台「零帳號」，`myUtils/worker.py` 與
+   `sau_cli.py` 仍會 import 它們。零帳號 ≠ 死程式碼。
+9. **每個 terminal 狀態都要有理由。** 寫入 `last_error` **和** `error_category`。
+   `cancelled` 卻沒有 `error_category` 是最糟的狀態（歷史上 2,462 筆）。
+10. **告警去重是「每個失敗組合 12 小時一次」**（`repeat_hours` 在 `/etc/vps-critical.json`）。
+    不要為了一次性事件去改 recipient 或關掉 monitor。
+
+---
+
+## 2. Repo 地圖
+
+| 路徑 | 角色 | 可以改嗎 |
+|---|---|---|
+| `myUtils/` | 活的 legacy 領域層（~53k 行）：`worker.py`、`jobs.py`、`prepared_publishers.py`、`queue_doctor.py`、`media_restore.py` … | ✅ 這是主戰場 |
+| `sau_app/` | Flask app factory、`extensions.py`（auth/tenancy/限流都在這裡掛）、`blueprints/`（`accounts`、`campaigns`、`media`、`profiles`、`legal`、`static_assets`） | ✅ **新路由住這裡** |
+| `sau_backend.py` | 7,364 行 / 143 路由的 monolith | ⚠️ **只能往外搬，不要加新路由**（`tests/test_monolith_budget.py` 會擋） |
+| `sau_core/` | 738 行「目標架構」：`contract.py`（claim 規則）、`states.py`、`failure.py`、`timeframe.py`、`routing.py` | 🧊 **凍結**，只讀 |
+| `sau_cli.py` | CLI（`sau` 指令）：登入、上傳、`profile create/list/show/delete` | ✅ |
+| `uploader/` | 各平台自動化（Playwright / API wrapper） | ✅ 但刪除前先查 import |
+| `scripts/` | 62 支維運腳本：`gate-new-revision.sh`、`release_checks.py`、`compact_queue.py`、`purge_*`、`reprep_campaigns.py` … | ✅ 小心，多數是一次性修復工具 |
+| `ops/` | **不在 git**：`inbox/`（= Drive 收件匣）、`container-jobs/`、`evidence/`、`verification/` | 🚫 不要 commit |
+| `docs/` | 32 份文件，見 [§11](#11-文件索引) | ✅ |
+| `tests/` | 256 個測試檔 | ✅ |
+| `db/` | `database.db` + Alembic | ⚠️ 只能透過 migration 改 schema |
+| `generated/`、`videoFile/` | 媒體（bind mount，**不會因重新部署消失**） | 🚫 不要手動刪 |
+| `logs/` | `worker.log`、`ci-watch.log`、`gate-new-revision.log`、`releases/gates/<sha>/`、`queue-doctor/` | 讀 |
+
+---
+
+## 3. Queue 契約（唯一真實來源：`sau_core/contract.py`）
+
+**Target 狀態：** `pending` `retrying` `running` `awaiting_delivery` `succeeded`
+`failed` `cancelled` `blocked` `needs_review`
+**Job 狀態：** `pending` `running` `awaiting_delivery` `succeeded` `failed` `cancelled`
+`blocked` `needs_review`
+
+### Claim 規則（哪些 target 現在可以被 worker 撿走）
+
+1. Target 必須是 `pending` / `retrying` / `awaiting_delivery`。
+2. 到期：`next_attempt_at` 為空或已過。
+3. **父 job 必須是活的**：`pending` / `running` / `awaiting_delivery`。
+   → **這條最會咬人**：job 掛在 `blocked` 時，它的 target 永遠撿不到，卻還算在 `pending` 裡。
+4. 排程只 gate「送出」；`awaiting_delivery` 的 receipt poll 不受排程限制。
+5. campaign 在 `preparing` / `draft` / `needs_review` 時不可 dispatch。
+
+### 三個不可違反的不變式
+
+- **`succeeded` 的 target 不可重寫**；`published` 的貼文不可撤銷。
+- **有 provider receipt 就不可重發。** 結果不確定時是 `awaiting_delivery` 或 `needs_review`，
+  永遠不是「重試」。這是為什麼一次五天的憑證中斷沒有產生任何重複貼文。
+- **失敗分類決定可重試性**，不是心情。`identity` / `missing` / `integrity` 是 terminal。
+
+### 誰可以寫 target 狀態
+
+有 20 個模組、31 條 `UPDATE publish_job_targets`。**新程式碼請走 `myUtils/jobs.py`**，
+不要自己寫 SQL（這是歷史 drifts 的主要來源）。
+
+### 對帳器
+
+`myUtils/queue_doctor.py` 是唯一被授權「修投影」的地方，含三類修復 + 一類偵測
+（活 target 掛在非活父 job → 重開）。它是**冪等**的，第二次跑必須是 no-op。
 
 ```bash
+# 只報告（安全）
+docker exec social-auto-upload python -m myUtils.queue_doctor --db /app/db/database.db
+# 套用（會寫 journal 到 /app/logs/queue-doctor/）
+docker exec social-auto-upload python -m myUtils.queue_doctor --db /app/db/database.db --apply
+```
+
+**健康的定義：`planned targets=0 jobs=0 posts=0 campaigns=0`。**
+
+---
+
+## 4. 怎麼上線一個改動（最重要的一節）
+
+### 4.1 動工前
+
+```bash
+cd ~/social-auto-upload
+git status --porcelain --untracked-files=all   # 必須是空的
+git pull --ff-only origin main
+```
+
+如果出現未追蹤檔案，先處理掉（移到 `backups/` 或加進 `.git/info/exclude`），
+**不要**留著開始改程式。
+
+### 4.2 本地驗證（在容器裡跑，不要在 host 用 production `.env`）
+
+production image **沒有 pytest**；要跑測試得用 gate 的驗證映像，或在 container 裡做
+功能驗證：
+
+```bash
+# 只讀語法 / import 檢查
+docker run --rm --user 1000:1000 -e PYTHONDONTWRITEBYTECODE=1 \
+  -v /home/will/social-auto-upload:/app:ro \
+  ghcr.io/willywang8216/social-auto-upload:commit-7cdf528 \
+  python -m py_compile myUtils/xxx.py
+```
+
+功能驗證建議直接呼叫函式（唯讀），例如對 queue / 監控類改動：
+
+```bash
+docker run --rm -e PYTHONDONTWRITEBYTECODE=1 \
+  -v /home/will/social-auto-upload:/app:ro -v /tmp/t.py:/tmp/t.py:ro \
+  ghcr.io/willywang8216/social-auto-upload:commit-7cdf528 python /tmp/t.py
+```
+
+> 動到 DB 的驗證請**複製一份 DB** 再跑（`shutil.copyfile`），不要對 production 試驗。
+
+### 4.3 推上去，讓 gate 決定
+
+```bash
+git add <files>
+git commit -m "fix(scope): 一句話說明為什麼"
+git fetch --quiet origin main
+git merge-base --is-ancestor origin/main HEAD || { echo "not a fast-forward"; exit 1; }
+git push origin main
+```
+
+- `gate-new-revision.sh` 每 **30 分鐘**跑一次，對 `origin/main` 跑三組：
+  **frontend**、**backend-3.12**、**backend-3.13**。三組都 `exit 0` 才會在
+  `logs/releases/gates/<sha>/` 產生 receipts。
+- `ci-watch` 每 **2 分鐘**檢查；**有 receipts 才部署**。
+- 部署本身會：暫停 claims → 線上 SQLite 快照並驗證可還原 → 在候選映像跑 migration →
+  啟動成對的 web/worker → 檢查 readiness 與非 draining heartbeat → 放行 claims。
+
+### 4.4 確認部署
+
+```bash
+cd ~/social-auto-upload
+tail -12 logs/gate-new-revision.log          # 看三組 exit=0 與 "receipts ready for <sha>"
+tail -6  logs/ci-watch.log                   # 看 "Deployed <sha>: matched images, schema, ..."
+cat logs/ci-watch.state                      # 應該等於部署的 sha
+docker inspect social-auto-upload --format '{{index .Config.Labels "org.opencontainers.image.revision"}}'
+docker inspect social-auto-upload-worker --format '{{index .Config.Labels "org.opencontainers.image.revision"}}'
+git rev-parse origin/main
+```
+
+**四個值（marker / web / worker / origin-main）必須一致。** 不一致就是沒部署完或有人在手動搞。
+
+### 4.5 出事怎麼回滾
+
+**正常做法：程式碼層回滾，讓 gate 重跑一次。**
+
+```bash
+git revert <bad-sha> && git push origin main
+```
+
+**需要立刻回到上一個已建置的 revision**（同樣會先做快照 + 驗證才切換）：
+
+```bash
+scripts/deploy-local.sh --help                       # 先看這版的實際參數
+scripts/deploy-local.sh --revision <full-40-hex-sha> --no-build
+```
+
+- 參數是 **`--revision` + 完整 40 字元 SHA**，不是 image tag。
+- `--no-build` 沿用既有的 `commit-<sha>` 映像；不加會重新建置。
+- 它**不做** DB downgrade、不強制 drain，這是刻意的。
+- 這是 `ci-watch` 用的同一支腳本，所以它同樣要求乾淨的 source。
+
+**不要**為了繞過 gate 去改 `release_checks.py` 或放寬 CHECKS。
+
+---
+
+## 5. 維運：cron、ops、log、告警
+
+### 5.1 排程（host cron 是唯一 scheduler）
+
+| 排程 | job id | 做什麼 |
+|---|---|---|
+| 每分鐘 | `will-vps-ops-836d20b4` | `vps-ops.sh watcher`：掃 Drive 收件匣（`/etc/cron.d/sau-inbox-watch`） |
+| `*/2` | `will-ci-watch-c8c59672` | 部署監督：有 receipts 就部署 |
+| `*/10` | `will-vps-ops-b6fca46f` | `inbox-monitor`：watcher 心跳 watchdog |
+| `*/10` | `will-vps-ops-e0f2c857` | `inbox-autopublish`：24h 倒數後自動發布 |
+| `*/15` | `will-vps-ops-9cd49121` | `inbox-archive`：發布後歸檔 Drive |
+| `*/15` | `will-vps-ops-d2101ee9` | `pipeline-monitor`：發文/offload/review/intake 告警 |
+| `*/30` | `will-sau-gate-3ad4e025` | release gate |
+| `17 *` | `will-sau-doctor-0926a1` | `queue_doctor --apply` |
+| `17,47 *` | `will-offload_to_drive-1ef0c179` | 本機媒體 → Drive |
+| `30 4` | `will-notion_schedule-83901aa6` | Notion 長文排程 |
+| `30 4` | `will-disk-reclaim-78f6323c` | 磁碟回收 |
+| `40 2` / `41 2` | `will-vps-ops-{0f3098b0,7a2f1da2}` | 憑證 / LLM-STT 推上 vault |
+
+全部包在 `/usr/local/sbin/vps-critical run --job <id> -- <command>` 裡。
+
+### 5.2 `vps-ops.sh` 的 7 個 job
+
+`watcher` · `inbox-monitor` · `pipeline-monitor` · `inbox-archive` · `inbox-autopublish` ·
+`vault-credentials` · `vault-llm-stt`
+
+路徑：`ops/container-jobs/controllers/<sha>/scripts/vps-ops.sh`（controller 目錄名是 hash，
+用 `ls` 找）。
+
+### 5.3 Log 在哪
+
+| Log | 位置 |
+|---|---|
+| Worker（發布主日誌） | `logs/worker.log` |
+| 每個 job 的輸出 | `/var/lib/vps-critical/<uid>/<job>.log`（2 MiB 輪替） |
+| 每個 job 的狀態 | `/var/lib/vps-critical/<uid>/<job>.json`（`exit_code` / `success` / `finished_at`） |
+| 部署 | `logs/ci-watch.log`、`logs/ci-watch-build-<sha>.log` |
+| Gate | `logs/gate-new-revision.log`、`logs/releases/gates/<sha>/` |
+| 對帳 | `logs/queue-doctor/queue-doctor-<ts>.jsonl` |
+| offload | `logs/offload.log` |
+| 容器 | `docker logs social-auto-upload-worker --tail 200` |
+
+### 5.4 告警
+
+```bash
+sudo /usr/local/sbin/vps-critical monitor --dry-run   # 看現在會報什麼（不寄信）
+```
+
+- 收件人與 `repeat_hours` 在 `/etc/vps-critical.json`。
+- 去重鍵 = **失敗組合的 hash**；同一組合最快 `repeat_hours`（預設 12h）才再寄。
+- **只寄失敗，不寄恢復。**
+- 新的失敗組合會立刻寄一封。
+- 系統監控**只看** `jobs[]` 白名單裡的 job。新增 cron job 時要一起加進去，否則它失敗永遠沒人知道
+  （`will-ci-watch` 就是這樣死了 9 天）。
+
+---
+
+## 6. 媒體與 provenance（為什麼歷史上大量目標被取消）
+
+```
+Drive 收件匣 → watcher 下載 → campaign → media_prep/watermark → artifact(local_path)
+   → publish target → claim → media_restore（必要時從遠端取回） → provider
+   → 發布後：archive 到 Drive、offload 刪本機檔
+```
+
+媒體可能同時存在三處：**本機 `generated/` / `videoFile/`**、**遠端（r2 / S3 / share / rclone）**、
+**`file_records` / `campaign_artifacts` 的紀錄**。
+
+### 鐵則
+
+**offload 刪除本機檔案之前，必須存在「可證明的還原對照」**：
+`file_records.storage_key` + `storage_backend_id`，或 `campaign_artifacts.public_url` / `remote_path`。
+
+沒有對照就刪 → worker 之後取不回 bytes → `PrerequisiteUnavailable("identity")`
+→ 因為 `identity` 是 **terminal**，target 第一次就永久 `blocked`。
+
+> 2026-12-22/23 共 171 個 target 就是這樣死的：本機檔沒了、遠端 404 或根本沒記錄。
+> 處置原則是「先證明、再取消，並寫明理由」，不是硬重試。
+
+### 判斷一個 target 還能不能發
+
+```bash
+sqlite3 -readonly db/database.db "
+SELECT t.id,
+       json_extract(j.payload_json,'\$.artifacts[0].local_path') lp,
+       COALESCE(json_extract(j.payload_json,'\$.artifacts[0].public_url'),
+                json_extract(j.payload_json,'\$.artifacts[0].remote_path')) src
+FROM publish_job_targets t JOIN publish_jobs j ON j.id=t.job_id
+WHERE t.status='pending';"
+```
+
+本機存在 = 可發；不存在但有 `src` = 需 restore；兩者皆無 = 不可發（要有理由地結案）。
+
+---
+
+## 7. 資料庫規則
+
+- **引擎：** SQLite，`journal_mode=delete`（**不是 WAL**，因為備份只複製 `database.db`）。
+  代價是併發寫入會撞鎖；這是刻意選擇，不要「順手」改成 WAL。
+- **併發：** web + worker + 13 個排程 + 每小時對帳器都在寫同一個檔。`busy_timeout` 各處不同
+  （15s / 30s / 60s），別再新增第 21 個 `_connect`（現有 86 處 `sqlite3.connect`）。
+- **查詢：** 一律 `sqlite3 -readonly` 或 `file:...?mode=ro`；長查詢前先 `PRAGMA busy_timeout`。
+- **寫入前快照：**
+
+  ```bash
+  sqlite3 db/database.db ".backup backups/<dir>/database-$(date -u +%Y%m%dT%H%M%S).db"
+  sqlite3 backups/<dir>/database-*.db "PRAGMA quick_check;"   # 要回 ok
+  ```
+
+- **Schema：** 只透過 Alembic（`migrations/`）。`db/createTable.py` 必須與 Alembic 保持一致
+  （有測試鎖住）。目前 head：`0032_retire_reddit_traces`。
+- **絕對不要**用舊快照覆蓋比它新的資料庫（會撤銷已發生的 provider 副作用）。
+
+### 常用唯讀查詢
+
+```bash
+DB=db/database.db
+sqlite3 -header -column $DB "SELECT status, COUNT(*) n FROM publish_job_targets GROUP BY status ORDER BY n DESC;"
+sqlite3 -header -column $DB "SELECT status, COUNT(*) n FROM publish_jobs GROUP BY status ORDER BY n DESC;"
+sqlite3 -header -column $DB "SELECT * FROM publish_destination_readiness;"     # 目的地授權
+sqlite3 -header -column $DB "SELECT * FROM credential_probes;"                # 憑證 canary
+sqlite3 $DB "SELECT COUNT(*) FROM publish_job_targets WHERE status='cancelled' AND error_category IS NULL;"  # 不可增長
+```
+
+---
+
+## 8. HTTP API 與認證
+
+### 認證
+
+`Authorization: Bearer <token>`，token 來自 `.env` 的 **`SAU_API_TOKENS`**（逗號分隔多組）。
+未設定 = open mode（本機已設定）。未帶 token → `401`。
+CSRF header（`X-CSRF-Token`）只對 **session cookie** 的呼叫有效，API token 不需要。
+
+> Token 不要寫進程式、log 或 commit。需要時從保管庫取。
+
+### 常用 endpoint
+
+| Method | Path | 說明 |
+|---|---|---|
+| GET | `/profiles` | 列 profile |
+| **POST** | **`/profiles`** | **建 profile**：`{"name","description","settings"}` |
+| PATCH | `/profiles/<id>` | 改 `name` / `description` / `settings` |
+| DELETE | `/profiles/<id>` | 刪 profile（**必須帶 `-X DELETE`**，否則只是 GET） |
+| GET/POST | `/profiles/<id>/accounts` | 該 profile 的帳號 / 新增帳號 |
+| GET | `/api/accounts` | 列帳號 |
+| GET | `/api/accounts/profiles` | 帳號用的 profile 清單 |
+| POST | `/publish-center/submit` | 提交發布任務 |
+| POST | `/upload` | 上傳檔案 |
+| GET | `/healthz`、`/readyz` | 健康探針 |
+
+```bash
+TOK=<你的 token>
+BASE=https://socialupload.iamwillywang.com
+
+curl -s -H "Authorization: Bearer $TOK" "$BASE/profiles"
+
+curl -s -X POST "$BASE/profiles" \
+  -H "Authorization: Bearer $TOK" -H 'Content-Type: application/json' \
+  -d '{"name":"口播開拍包","description":"口播短影音",
+       "settings":{"defaultLanguage":"zh-Hant","timezone":"Asia/Taipei"}}'
+
+curl -s -X DELETE -H "Authorization: Bearer $TOK" "$BASE/profiles/11"
+```
+
+### 兩個必須知道的 API 缺口
+
+1. **介面沒有「新增 Profile」按鈕。** `POST /profiles` 存在，但 SPA 只把 profile 當下拉選單。
+   這是已知的 UI 缺口，不是你的操作錯誤。
+2. **`POST /profiles` 只收 `name` / `description` / `settings`。** 品牌欄位
+   （`system_prompt`、`writing_style_prompt`、`contact_details`、`default_cta`、
+   `default_hashtags`、`default_link`、`watermark_config_id`、`watermark_text`、`bio_links`）
+   **API 不吃**，`default_language` / `timezone` 這兩個**資料行**也不吃 —— 只會寫進 `settings_json`。
+
+   實務影響：API 建出來的是**空殼 profile**。語言路由會讀
+   `settings.defaultLanguage`（優先於資料行），所以功能上會對，但資料行會停在 `en`，
+   之後看報表會誤判。要乾淨就得補 SQL：
+
+   ```sql
+   UPDATE profiles SET default_language='zh-Hant', timezone='Asia/Taipei',
+          system_prompt='...', default_cta='...' WHERE id=<id>;
+   ```
+
+### Cookie 路徑綁 profile slug
+
+`add_account` 用 `resolve_cookie_path(platform, profile.slug, account_name)` 決定 cookie 檔位置。
+**把帳號從 A profile 搬到 B profile 會讓 cookie 路徑對不上，等於要重新登入。**
+所以「先掛在別的 profile、之後再搬」不是免費的。
+
+---
+
+## 9. 驗證與健康檢查
+
+```bash
+cd ~/social-auto-upload
+
+# 1) 工作目錄與 release 前置
+git status --porcelain --untracked-files=all          # 空
+python3 scripts/release_checks.py --root . clean      # 印出 40 字元 sha
+python3 ops/container-jobs/controllers/*/ci-watch-supervisor.py --check-only
+
+# 2) 部署一致性（四個值要相同）
+cat logs/ci-watch.state; git rev-parse origin/main
+docker inspect social-auto-upload        --format '{{index .Config.Labels "org.opencontainers.image.revision"}}'
+docker inspect social-auto-upload-worker --format '{{index .Config.Labels "org.opencontainers.image.revision"}}'
+
+# 3) 服務健康
+curl -s -o /dev/null -w '%{http_code}\n' http://127.0.0.1:5409/readyz
+docker ps --format '{{.Names}} {{.Status}}' | grep social-auto-upload
+
+# 4) Queue 一致性
+docker exec social-auto-upload python -m myUtils.queue_doctor --db /app/db/database.db
+sqlite3 db/database.db "SELECT COUNT(*) FROM publish_jobs j WHERE j.status NOT IN ('pending','running','awaiting_delivery')
+  AND EXISTS (SELECT 1 FROM publish_job_targets t WHERE t.job_id=j.id AND t.status IN ('pending','retrying','awaiting_delivery'));"
+  # 必須是 0：活 target 掛在非活父 job = 永遠發不出去
+
+# 5) 監控與告警
+sudo /usr/local/sbin/vps-critical monitor --dry-run    # 只該看到真實問題
+sudo journalctl -u cron --since "-20 min" | grep "failed, exit"
+
+# 6) Worker 心跳（要 < 10 分鐘）
+sqlite3 db/database.db "SELECT worker_id, heartbeat_at FROM worker_heartbeats ORDER BY heartbeat_at DESC LIMIT 1;"
+```
+
+**健康的樣子：** 目錄乾淨、四個 sha 一致、`readyz` 200、queue_doctor 全 0、
+`pending` 為 0 或有可發的媒體、告警只剩真實問題、心跳是新的。
+
+---
+
+## 10. 不要做的事
+
+- ❌ 手動 `docker compose up -d` / 手動 tag 映像部署（會被 gate 拒絕，或造成 sha 漂移）
+- ❌ 改 `.gitignore` 來「讓目錄變乾淨」（會製造新的 dirty）
+- ❌ 放寬 gate / 跳過 receipts / 改 `release_checks.py`
+- ❌ 對 `succeeded` 或 `published` 的資料做任何重寫
+- ❌ 大規模重試 `blocked` / `failed`（先證明媒體存在）
+- ❌ 刪 `uploader/*`、`videoFile/_library/`、`ops/inbox/watch.py`
+- ❌ 對 production DB 跑 `VACUUM`、長交易、或 `UPDATE` 而不先快照
+- ❌ 把 `.env`、token、cookie、`ops/` 提交進 git
+- ❌ 在 host 上用 production `.env` 跑測試套件
+
+---
+
+## 11. 文件索引
+
+| 主題 | 文件 |
+|---|---|
+| 架構現況 / 改版決策 | `docs/architecture/current-state.md`、`revamp-20261201.md`、`decision-20261222-strangler-freeze.md` |
+| VPS 佈局與容器化驗證 | `docs/vps-operations-layout.md` |
+| 發布可靠性（SLO / canary / 對帳） | `docs/scheduled-publication-reliability.md` |
+| 失敗復原 | `docs/failed-publication-recovery.md` |
+| 媒體儲存不變式 | `docs/media-storage-pipeline.md` |
+| Pipeline 監控與歸檔 | `docs/pipeline-monitoring.md` |
+| Drive 收件匣檔名慣例 | `docs/gdrive-filename-convention.md` |
+| Notion 欄位對映 | `docs/notion-field-mapping.md` |
+| 平台限制（單一真實來源） | `docs/platform-posting-limits.md` + `myUtils/platform_limits.py` |
+| API | `docs/api-reference.md`、`docs/api-rate-limits.md` |
+| CLI | `docs/CLI.md` |
+| MCP（給 agent 的原生工具） | `docs/mcp.md` |
+| Agent bootstrap prompt | `docs/agent-bootstrap.md` |
+| CI / gate 細節 | `docs/ci-watch.md` |
+| 2026-12 稽核報告 | 見 repo 外的 `SAU-AUDIT-2026-12-22.md` |
+
+---
+
+## 12. 繼承自上游（原始專案參考）
+
+以下保留上游開源專案 `dreammis/social-auto-upload` 的說明，供平台能力對照。
+**本部署實際只啟用**：bluesky、twitter、telegram、threads、facebook、instagram、
+tiktok、youtube、nw_sw_blog、teaching_blog（見 `accounts` 表）。其餘平台的上傳器仍在
+repo 內且被 `worker.py` import，但沒有帳號。
+
+### 平台支援對照
+
+| 平台 | 登入 | 影片 | 圖文 | 長文 | 定時 | API 發佈 | 備註 |
+|---|---|---|---|---|---|---|---|
+| TikTok | ✅ | ✅ | — | — | ✅ | ✅ | Content Posting API，支援 Direct Post、chunk 上傳 |
+| YouTube | ✅ | ✅ | — | — | ❌ | — | 瀏覽器自動化（Studio），支援播放清單 / 可見性 |
+| Twitter / X | ✅ | ✅ | — | — | ✅ | ✅ | OAuth API |
+| Facebook | ✅ | ✅ | — | — | ✅ | ✅ | Graph API，長效 token 自動延長 |
+| Instagram | ✅ | ✅ | ✅ | — | ✅ | ✅ | Graph API |
+| Threads | ✅ | ✅ | — | — | ✅ | ✅ | Threads API |
+| Telegram | ✅ | — | ✅ | ✅ | ✅ | ✅ | MTProto 或 Bot API；單帳號多 `chatIds` fan-out |
+| Bluesky | ✅ | ✅ | ✅ | ✅ | ✅ | ✅ | AT Protocol，成人內容 self-label |
+| 抖音 / 小紅書 / 快手 / B站 / 視頻號 / 百家號 | ✅ | ✅ | 部分 | — | ✅ | — | 瀏覽器自動化，**本部署未使用** |
+| Medium / Substack | ✅ | — | — | ✅ | 部分 | — | 瀏覽器自動化 |
+| **Reddit** | — | — | — | — | — | — | **2026-12-11 已退役**（程式、資料、OAuth 全部移除） |
+
+### 安裝與快速開始（自建環境用）
+
+```bash
+cp conf.example.py conf.py
+cp .env.example .env
+docker compose up -d
+open http://localhost:5409          # Web UI
+```
+
+```bash
+uv sync --extra web                 # CLI
 sau profile create --name "Acme Corp"
-sau profile list
 sau douyin login --account <account_name> --profile acme-corp
 sau douyin upload-video --account <account_name> --file videos/demo.mp4 --title "標題"
 ```
 
-## 安裝指南
+> ⚠️ 上面是**上游專案**的起手式。在本機（production）請不要用 `docker compose up` 起服務，
+> 走 [§4](#4-怎麼上線一個改動最重要的一節) 的 gate 流程。
 
-### 自己上手使用
-
-安裝、更新、環境準備已經統一收斂到文件：
-
-- [安裝說明](./docs/install.md)
-- [更新說明](./docs/update.md)
-
-### Docker 部署
+### MCP 伺服器（給 AI agent）
 
 ```bash
-# 複製配置
-cp conf.example.py conf.py
-cp .env.example .env
-
-# 啟動服務
-docker compose up -d
-
-# 存取 Web UI
-open http://localhost:5409
-```
-
-### CLI 使用
-
-```bash
-# 安裝
-uv sync --extra web
-
-# 抖音
-sau douyin login --account <account_name>
-sau douyin upload-video --account <account_name> --file videos/demo.mp4 --title "標題"
-
-# TikTok
-sau tiktok login --account <account_name>
-```
-
-### MCP 伺服器（給 AI Agent 用）
-
-`sau-mcp` 把所有 CRUD / 排程操作包成 [Model Context Protocol](https://modelcontextprotocol.io) 工具，AI Agent（Claude Desktop、Cursor、自訂 OpenAI Agents 等）可以直接管理帳號、預約發文。
-
-```bash
-# 一次註冊到所有偵測到的 MCP 用戶端（冪等）
-sau skill install
-
-# 預覽會動到哪些設定檔，不實際寫入
+sau skill install          # 冪等註冊到 Claude Desktop / Cursor / Claude Code
 sau skill install --dry-run
-
-# 移除
-sau skill remove
-
-# 查看狀態
-sau skill list
+sau-mcp                    # stdio
+SAU_MCP_TRANSPORT=http SAU_MCP_HOST=0.0.0.0 SAU_MCP_PORT=8765 sau-mcp   # HTTP
 ```
 
-```bash
-# stdio（本地 Agent 預設）
-sau-mcp
+`whoami` 確認工作區，`accounts_health` 看各平台有幾個 `ready`。
+MCP 與 UI 共用同一個 SQLite，UI 的變更在下一次 list/get 就可見，不需重啟。
+詳見 `docs/mcp.md`。
 
-# HTTP（給遠端 Agent 用）
-SAU_MCP_TRANSPORT=http SAU_MCP_HOST=0.0.0.0 SAU_MCP_PORT=8765 sau-mcp
-```
+### 平台發佈限制（2026）
 
-**首次設定流程：**
+以 `myUtils/platform_limits.py` 為**單一真實來源**（由 `tests/test_platform_limits.py` 鎖定）。
+逐平台備註與來源見 `docs/platform-posting-limits.md`。
 
-1. 在 Web UI 至少綁定一個帳號（`/#/accounts` 點選平台並完成登入）。
-   Cookie 平台（抖音、小紅書、快手、B 站、微信視頻號）需要瀏覽器登入；
-   OAuth 平台（TikTok、YouTube、Meta、Threads、X）的 callback
-   也由 Flask 後端處理，所以第一次一定會經過 UI。
-2. 跑 `sau skill install`，把 `sau-mcp` 註冊到 Claude Desktop / Cursor /
-   Claude Code（冪等，可重跑）。
-3. **重啟 AI 客戶端**，讓它發現新的 MCP 伺服器。
-4. 在 Agent 對話裡下：`whoami` 確認工作區，再下 `accounts_health`
-   看每個平台有幾個 `ready`。`ready: 0` 表示該平台還沒在 UI 登入。
+| 平台 | 內文上限 | 單圖 | 影片檔 | 影片長度 | 圖/篇 |
+|---|---|---|---|---|---|
+| X / Twitter | 280（Premium 25,000） | 5 MB | 512 MB 免費 / 8 GB API | 140s 免費 / 20min API | 4 |
+| Bluesky | 300 graphemes / 3,000 bytes | 2 MB | 300 MB | 600s | 10 |
+| Facebook | 63,206 | 30 MB | 4 GB | 241min | 2–10 |
+| Instagram | 2,200 | 8 MB | 300 MB | 900s | 2–10 |
+| Threads | 500 | 8 MB | 1 GB | 300s | 2–20 |
+| TikTok | 4,000 App / 2,200 API | 20 MB | 4 GB | 600s App / 3,600s Web | 1–35 |
+| YouTube | 標題 100 / 說明 5,000 | 縮圖 2 MB | 256 GB / 12h | 43,200s | — |
+| Telegram | 4,096 | — | 2 GB / 4 GB Premium | 無硬性 | 10 |
 
-之後在 `/#/accounts` 改 nickname、分組、新增/刪除帳號，或者在 `/#/profiles`
-調整 profile，Agent 下一次呼叫 `accounts_list` / `profiles_list` 就會看到
-新的結果 —— MCP 跟 UI 共用同一個 SQLite 檔，不需要重啟或同步。
+> 平台限制會變動；發佈前以官方文件為準。
 
-任何 UI 上的 CRUD（帳號/Profile/分組/Template/排程）都會在 agent 下一個
-list/get 呼叫時自動可見；只有 server 端重啟才會清掉 agent process 內
-的 in-memory cursor，磁碟上的 workspace 狀態不受影響。詳見
-[docs/mcp.md](./docs/mcp.md) 的「Live sync」段。
+### 授權
 
-什麼仍然需要 UI：每個平台的第一次登入、媒體素材處理（浮水印、縮圖）、
-初次 schema 初始化（`python db/createTable.py`）。
-
-完整工具列表、傳輸設定、Claude Desktop 設定範例請見 [docs/mcp.md](./docs/mcp.md)。
-
-## 快速開始
-
-### 方式 1：使用 CLI
-
-```bash
-# 抖音
-sau douyin login --account <account_name>
-sau douyin upload-video --account <account_name> --file videos/demo.mp4 --title "標題" --desc "描述"
-
-# 小紅書
-sau xiaohongshu login --account <account_name>
-sau xiaohongshu upload-video --account <account_name> --file videos/demo.mp4 --title "標題"
-
-# Bilibili
-sau bilibili login --account <account_name>
-sau bilibili upload-video --account <account_name> --file videos/demo.mp4 --title "標題" --tid 249
-
-# YouTube
-sau youtube login --account <account_name>
-sau youtube upload-video --account <account_name> --file videos/demo.mp4 --title "標題" --visibility public
-```
-
-### 方式 2：使用 Web UI
-
-1. 啟動服務：`docker compose up -d`
-2. 開啟瀏覽器：`http://localhost:5409`
-3. 新增帳號並登入
-4. 上傳影片並發佈
-
-### 方式 3：使用 API
-
-所有功能都可以透過 REST API 存取。詳見 [API 參考文件](./docs/api-reference.md)。
-
-```bash
-# 上傳檔案
-curl -X POST https://socialupload.iamwillywang.com/upload \
-  -H "Authorization: Bearer YOUR_TOKEN" \
-  -F "file=@video.mp4"
-
-# 列出帳號
-curl -H "Authorization: Bearer YOUR_TOKEN" \
-  https://socialupload.iamwillywang.com/api/accounts
-
-# 提交發佈任務
-curl -X POST https://socialupload.iamwillywang.com/publish-center/submit \
-  -H "Authorization: Bearer YOUR_TOKEN" \
-  -H "Content-Type: application/json" \
-  -d '{"profileIds":[3],"selectedAccountIds":[77],"mediaFilePaths":["uploads/uuid_video.mp4"],"brief":"My post"}'
-```
-
-## 支援平台
-
-### Telegram
-
-> ✅ **已實作**：本人 MTProto 發布（PR #44）+ 發布目標選擇器（PR #49）+ 多 chatIds fan-out（PR #49）。更多詳見 [Backlog → Telegram 多目標發佈與訂閱管理](#telegram-多目標發佈與訂閱管理)。
-
-### Reddit（已退役）
-
-Reddit 支援已於 2026-12-11 移除：平台登錄、帳號驗證、OAuth 入口與上傳器都已刪除，
-既有 Reddit 貼文與排程資料也已清除。以下歷史紀錄僅供回溯。
-
-### TikTok
-
-TikTok 使用 Content Posting API：
-
-- 支援 Direct Post 和 FILE_UPLOAD 模式
-- 自動處理 chunk 上傳（5MB-64MB）
-- 支援影片長度驗證、隱私設定、互動設定
-- 商業內容揭露和品牌合作內容標記
-
-### Facebook / Instagram / Threads
-
-使用 Meta Graph API：
-
-- 長效 token 自動延長（60天）
-- 支援圖片和影片上傳
-- 自動 token 過期檢測和重新授權提示
-
-## 平台發佈限制（2026）
-
-各平台的內文長度、媒體大小、影片長度與張數上限，會因「App / 網頁」與「公開 API」而不同。實際強制執行以 [`myUtils/platform_limits.py`](./myUtils/platform_limits.py) 為**單一真實來源**（由 `tests/test_platform_limits.py` 鎖定，產文、媒體處理與各 publisher 皆讀取此模組）。完整逐平台備註、位元組換算與來源連結見 [`docs/platform-posting-limits.md`](./docs/platform-posting-limits.md)。
-
-| 平台 | 內文上限 | 單檔圖片 | 影片檔案 | 影片長度 | 圖片/篇 | 影片/篇 |
-| --- | --- | --- | --- | --- | --- | --- |
-| X / Twitter | 280（Premium 25,000） | 5 MB（GIF 15 MB） | 512 MB 免費 / 8 GB API | 140 秒免費 / 20 分 API | 4 | 1 |
-| Bluesky | 300 graphemes / 3,000 bytes | 2 MB | 300 MB | 600 秒 | 10 | 1 |
-| Facebook | 63,206 | 30 MB | 4 GB（有機 ~10 GB） | 241 分（Reels 無上限） | 2–10（輪播） | 1 |
-| Instagram | 2,200 | 8 MB（API） | 300 MB（API） | 900 秒（API） | 2–10 API / 20 App | 混合 |
-| Threads | 500 | 8 MB | 1 GB | 300 秒 | 2–20 | 混合 |
-| TikTok | 4,000 App / **2,200 API** | 20 MB | 4 GB API | 600 秒 App / 3,600 秒 Web | 1–35 | 1 |
-| YouTube | 標題 100 / 說明 5,000 | 縮圖 2 MB | 256 GB 或 12 小時 | 43,200 秒（已驗證） | — | 1 |
-| Telegram | 4,096 文字 / 1,024 說明 | — | 2 GB 免費 / 4 GB Premium | 無硬性 | 10 | 10 |
-| LinkedIn | 3,000 | ~5–10 MB | 5 GB | 900 秒桌機 / 600 秒行動 | 20 | 1 |
-| Pinterest | 標題 100 / 說明 800 | 20 MB | 2 GB | 300 秒（廣告 900 秒） | 20（Idea Pin） | 1 |
-
-> ⚠️ 平台限制會變動，且 Reddit 子版／Facebook 粉專／Telegram 頻道可再加嚴。發佈前請以文件內的官方來源為準。
-
-## 詳細文件
-
-- [安裝說明](./docs/install.md)
-- [更新說明](./docs/update.md)
-- [CLI 使用說明](./docs/CLI.md)
-- [MCP 伺服器（AI Agent 整合）](./docs/mcp.md)
-- [Agent Bootstrap Prompt](./docs/agent-bootstrap.md)
-- [API 參考文件](./docs/api-reference.md)
-- [API 速率限制與配額](./docs/api-rate-limits.md)
-- [平台發佈限制（2026）](./docs/platform-posting-limits.md)
-- [Drive 收件匣檔名慣例 / 轉錄 / 語系路由 / 歸檔 metadata](./docs/gdrive-filename-convention.md)
-- [Pipeline 監控與自動歸檔（告警、watchdog、Drive 收件匣）](./docs/pipeline-monitoring.md)
-- [2026-10-20 新上傳處理報告（排程深度、audio-artifact 事故、PIL 當機）](./reports/inbox-new-uploads-2026-10-20.md)
-- [Media storage pipeline（離線不變式）](./docs/media-storage-pipeline.md)
-
-## 交流與支援
-
-如果您也是獨立開發者、技術愛好者，對 #技術變現 #AI創業 #跨境電商 #自動化工具 #影片創作 等話題感興趣，歡迎加入社群交流。
-
-## 貢獻指南
-
-歡迎各種形式的貢獻，包括但不限於：
-
-- 提交 Bug報告 和 Feature請求
-- 改進程式碼、文件
-- 分享使用經驗和教程
-
-## 許可證
-
-本項目暫時採用 [MIT License](LICENSE) 開源許可證。
-
-## 📋 Backlog（規劃中 / 未排程）
-
-追蹤已討論過、但尚未排入具體版本的功能請求與改進項目。
-
-### Telegram 多目標發佈與訂閱管理
-
-- **狀態**：Phase 1 + 2 已完成；Phase 3 提案中（訂閱／成員管理仍待啟動）
-- **目標**：把 Telegram 從「單帳號 → 單一 `chatId`」升級為「單帳號 → 多個 channels / groups + 訂閱／成員管理」。
-- **背景**：現有 Telegram 整合走 Bot API（`api.telegram.org/bot{token}/...`），每個 `accounts.config_json` 只存一個 `chatId`。多 channel / group 場景需要重複建立帳號，且沒有訂閱／成員管理能力（Bot API 無法收款、發票、踢人）。
-- **已完成（Phase 1 + 2）**：
-  1. **多目標發佈**：同一支 bot 一次發送到多個 `chat_id`（channels、groups、supergroups、私聊皆可），由 `config.chatIds: list[str]` 攜帶，`payload.draft.chatIds`（per-publish override）> `config.chatIds` > `config.chatId`（legacy 單一）。後端 fan-out 已實作，部分失敗不會拖累其他 chat。
-  2. **Web UI 多選**：AccountManagement 連線 modal 新增「Configure manually」分頁可直接建立帶 `chatIds` 的 Telegram 帳號；PublishCenter 對 Telegram 帳號顯示多選 chat-id 選擇器，並保留 per-publish override。
-  3. **連線檢查**：記錄 `telegramChatTitles`（list）+ `telegramChatTitle`（joined string，舊相容）。
-- **未完成（Phase 3）**：
-  1. **成員管理**：
-     - 接收 `chat_member` / `my_chat_member` 更新，記錄使用者加入／離開事件。
-     - 串接外部支付（Stripe、Telegram Stars、Crypto Bot 任一）後，依付費狀態自動 `banChatMember` / `unbanChatMember`。
-     - 提供 join request 審批流程（`approveChatJoinRequest` / `declineChatJoinRequest`）。
-  2. **資料模型**：新增 `telegram_chat_targets`（account_id, chat_id, kind, title, enabled）與 `telegram_memberships`（user_id, chat_id, status, expires_at）。
-- **非目標**：Bot API 不支援金流，所以本期不包含「收款」本身；只負責「收到 webhook 之後的成員控管」。
-- **預估影響**：觸及 `myUtils/prepared_publishers.py`（已完成）、`sau_backend.py`（Phase 3 新增路由）、前端 `publish-center`（已完成）+ `account-management`（已完成）、新 Alembic revision（Phase 3）。
-- **驗證方式**：Phase 1+2 由 `tests/test_prepared_publishers.py` + `tests/test_campaigns_http.py` 涵蓋；Phase 3 需要新增 webhook 接收與 member reconciliation 測試。
-
-### Reddit 內容創作輔助（已拒絕，僅作紀錄）
-
-- **狀態**：Reddit Data API 申請被拒，原因是用途與「Responsible Builder Policy」不符。
-- **原因**：政策明令禁止「商業化 Reddit 資料」與「用於訓練／挖掘／爬取資料」，包括把 Reddit 內容改寫後發到其他平台。
-- **替代方案**：瀏覽器自動化（Playwright）、手動閱讀、Google Trends 等第三方工具。Telegram Bot 也不能取代 Reddit 內容來源。
+上游為 MIT License。本 fork 的營運設定（`.env`、`ops/`、品牌資料）不屬於開源授權範圍。
