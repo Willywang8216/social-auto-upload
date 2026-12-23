@@ -22,6 +22,8 @@ logger = logging.getLogger(__name__)
 
 from utils.conf_defaults import BASE_DIR, default_db_path
 
+from myUtils import rclone_config
+
 DB_PATH = default_db_path()
 
 UPLOAD_STATUS_PENDING = "pending"
@@ -331,7 +333,11 @@ def upload_asset_to_rclone(
     remote_spec = f"{remote}:{remote_path}"
     try:
         subprocess.run(
-            ["rclone", "copyto", str(local_path), remote_spec],
+            # /app is root-owned and read-only, so rclone cannot write its token
+            # temp file next to the mounted config. Hand it a writable copy, the
+            # same way media_restore and rclone_storage already do.
+            rclone_config.with_writable_config(
+                ["rclone", "copyto", str(local_path), remote_spec]),
             check=True, capture_output=True, text=True,
         )
     except subprocess.CalledProcessError as e:
