@@ -39,12 +39,17 @@ from datetime import datetime, timezone
 from pathlib import Path
 
 from myUtils import campaign_delivery, jobs
-from sau_core import failure, states
+from sau_core import contract, failure, states
 
 DB_PATH = Path(__file__).resolve().parent.parent / "db" / "database.db"
 JOURNAL_DIR = Path(__file__).resolve().parent.parent / "logs" / "queue-doctor"
 
 TERMINAL_JOB_STATUSES = {"succeeded", "failed", "cancelled", "blocked", "needs_review"}
+
+#: Attention-only parents whose live targets make the parent state stale.
+#: Terminal parents (cancelled/failed) are never reopened: that would resurrect
+#: work the operator or the provider already settled.
+REOPENABLE_JOB_STATES = ("blocked", "needs_review")
 LIVE_TARGET_STATUSES = ("pending", "retrying", "running", "awaiting_delivery")
 
 # Only these post statuses are safe to rewrite: they claim the work is still in
@@ -311,6 +316,33 @@ def plan_job_repairs(conn: sqlite3.Connection) -> list[dict]:
     return changes
 
 
+def plan_parent_state_repairs(conn: sqlite3.Connection) -> list[dict]:
+    """Jobs parked in an attention state that still hold claimable work.
+
+    ``sau_core.contract`` rule 3 refuses to claim a target whose parent job is
+    not ``pending``/``running``/``awaiting_delivery``. A ``blocked`` or
+    ``needs_review`` parent therefore holds targets that can never publish while
+    still counting toward the queue and toward the content runway.
+
+    This is the complement of :func:`plan_job_repairs`: that settles a job with
+    no live target, this reopens a job whose live target was stranded by a
+    reschedule. On 2026-12-22 six such jobs held six unreachable targets, and
+    this report called itself a fixed point throughout.
+    """
+    placeholders = ", ".join("?" * len(REOPENABLE_JOB_STATES))
+    rows = conn.execute(
+        "SELECT j.id AS job_id, j.status AS job_status, COUNT(t.id) AS live_targets "
+        "  FROM publish_jobs j JOIN publish_job_targets t ON t.job_id = j.id "
+        f" WHERE j.status IN ({placeholders}) "
+        "   AND t.status IN ('pending','retrying','awaiting_delivery') "
+        " GROUP BY j.id ORDER BY j.id",
+        REOPENABLE_JOB_STATES,
+    ).fetchall()
+    return [{"kind": "job_parent_state", "job_id": row["job_id"],
+             "from": row["job_status"], "live_targets": row["live_targets"]}
+            for row in rows]
+
+
 # ------------------------------------------------------------- failure  guidance
 
 def failure_guidance(conn: sqlite3.Connection) -> list[dict]:
@@ -396,6 +428,7 @@ def apply_repairs(conn: sqlite3.Connection, *, journal_dir: Path, dry_run: bool)
     zombie_changes = plan_zombie_repairs(conn, _now())
     post_changes = plan_post_repairs(conn)
     campaign_changes = plan_campaign_repairs(conn)
+    parent_changes = plan_parent_state_repairs(conn)
 
     path, handle = _journal_handle(journal_dir)
     applied = {"targets": 0, "jobs": 0, "posts": 0, "campaigns": 0}
@@ -448,6 +481,13 @@ def apply_repairs(conn: sqlite3.Connection, *, journal_dir: Path, dry_run: bool)
                 ).fetchone()
                 if known and after and after[0] != known[0]:
                     applied["jobs"] += 1
+
+            # Then reopen a parent that a reschedule stranded in an attention
+            # state while it still owned live work. Counted as a job repair.
+            for change in parent_changes:
+                handle.write(json.dumps({"at": _now(), "action": "job_parent_state", **change}) + "\n")
+                jobs._recount_job(conn, change["job_id"], allow_reopen=True)
+                applied["jobs"] += 1
 
         for change in post_changes:
             handle.write(json.dumps({"at": _now(), "action": "post", **change}) + "\n")
@@ -503,7 +543,7 @@ def apply_repairs(conn: sqlite3.Connection, *, journal_dir: Path, dry_run: bool)
     return {
         "planned": {
             "targets": len(target_changes),
-            "jobs": len(plan_job_repairs(conn)),
+            "jobs": len(plan_job_repairs(conn)) + len(parent_changes),
             "posts": len(post_changes),
             "campaigns": len(campaign_changes),
         },
@@ -541,11 +581,12 @@ def report(conn: sqlite3.Connection, now: str) -> dict:
         "posts_by_status": posts,
         "planned_repairs": {
             "targets": len(plan_target_repairs(conn)),
-            "jobs": len(plan_job_repairs(conn)),
+            "jobs": len(plan_job_repairs(conn)) + len(plan_parent_state_repairs(conn)),
             "posts": len(plan_post_repairs(conn)),
             "campaigns": len(plan_campaign_repairs(conn)),
         },
         "campaign_not_ready": len(plan_zombie_repairs(conn, now)),
+        "job_parent_state": len(plan_parent_state_repairs(conn)),
         "state_violations": states.summary(conn),
         "failure_guidance": failure_guidance(conn),
         "unclaimable_due": explain_unclaimable(conn, now),
