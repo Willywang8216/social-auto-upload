@@ -264,3 +264,8 @@ db/*.db-wal
 db/*.db-shm
 db/*.before-*
 db/*.sqlite3
+
+# Stray rclone config backups: an untracked file here makes
+# release_checks.refuse() reject every gate and deploy, silently.
+# 2026-12-13 two of these blocked the release train for nine days.
+rclone-cache.conf.bak-*
