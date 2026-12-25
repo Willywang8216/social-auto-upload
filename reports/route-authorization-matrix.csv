@@ -62,6 +62,15 @@ path,methods,endpoint,source_file,source_line,auth_class,tables_detected,tables_
 /api/publish/teaching-repurpose/tasks/<int:task_id>/regenerate,POST,teaching_repurpose.regenerate,sau_app/repurpose/routes.py,110,bearer,,profiles;repurpose_kits;repurpose_tasks;repurpose_releases,route-permission+teaching-workspace,none,none,y,strict,teaching-workspace,P1,Teaching v2: generation flag plus legacy source owner; exact existing source with new request/kit/format plan; no article or approval fields accepted; released sources require reconciliation instead
 /api/publish/teaching-repurpose/tasks/<int:task_id>/release,POST,teaching_repurpose.release_task,sau_app/repurpose/routes.py,148,bearer,,profiles;accounts;repurpose_tasks;repurpose_releases;repurpose_deliveries;file_records;media_assets;media_groups;media_group_items;campaigns;campaign_posts;campaign_artifacts;publish_jobs;publish_job_targets,route-permission+teaching-workspace+signed-owner,none,approved private assets to protected data/publish (copy),y,strict,teaching-owner-only,P1,Teaching v2: separate release flag and legacy owner plus fresh exact signed Notion/website handoff; bounded capacity and calendar gates; atomic known jobs with useLlm:false; JSON cannot create approval; repeats inspect original deliveries
 /api/sheet-exports,GET,api_list_sheet_exports,sau_backend.py,6772,bearer,campaign_artifacts;campaign_posts;campaigns;sheet_exports,sheet_exports,none,none,none,n,standard,workspace,P1,global list
+/api/social/accounts,GET,sau_social.social_accounts,sau_app/blueprints/social.py,145,bearer,,,,,,,,,,
+/api/social/audit,GET,sau_social.social_audit,sau_app/blueprints/social.py,321,bearer,,,,,,,,,,
+/api/social/capabilities,GET,sau_social.social_capabilities,sau_app/blueprints/social.py,127,bearer,,,,,,,,,,
+/api/social/dm,POST,sau_social.social_dm,sau_app/blueprints/social.py,310,bearer,,,,,,,,,,
+/api/social/draft,POST,sau_social.social_draft,sau_app/blueprints/social.py,232,bearer,,,,,,,,,,
+/api/social/inbox,GET,sau_social.social_inbox,sau_app/blueprints/social.py,164,bearer,,,,,,,,,,
+/api/social/reply,POST,sau_social.social_reply,sau_app/blueprints/social.py,305,bearer,,,,,,,,,,
+/api/social/threads,POST,sau_social.social_thread_upsert,sau_app/blueprints/social.py,196,bearer,,,,,,,,,,
+/api/social/threads/<int:thread_id>/messages,GET,sau_social.social_thread_messages,sau_app/blueprints/social.py,183,bearer,,,,,,,,,,
 /api/system/health,GET,system_health,sau_backend.py,7265,bearer,publish_job_targets;publish_jobs,,,,,,,,,
 /api/telegram/available-targets,GET,telegram_available_targets,sau_backend.py,6924,bearer,,,,,,,,,,
 /api/watermark-configs,GET,api_list_watermark_configs,sau_backend.py,6698,bearer,watermark_configs,watermark_configs,none,none,none,n,standard,workspace,P1,

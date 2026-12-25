@@ -22,6 +22,7 @@ from mcp_server.tools import (
     jobs,
     profiles,
     publish,
+    social,
     templates,
 )
 
@@ -56,6 +57,7 @@ def build_server() -> FastMCP:
     publish.register(mcp)
     inbox.register(mcp)
     discovery.register(mcp)
+    social.register(mcp)
     return mcp
 
 

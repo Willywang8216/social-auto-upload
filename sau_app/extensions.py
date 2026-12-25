@@ -119,6 +119,12 @@ def init_extensions(app: Flask, *, environ: Mapping[str, str] | None = None) -> 
     if "sau_publish_templates" not in app.blueprints:
         app.register_blueprint(publish_templates_bp)
 
+    # Social inbox: capability matrix, threads, drafts, replies and DMs.
+    from .blueprints.social import social_bp
+
+    if "sau_social" not in app.blueprints:
+        app.register_blueprint(social_bp)
+
     # Media-group creation and listing.
     from .blueprints.media_groups import media_groups_bp
 

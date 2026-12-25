@@ -82,6 +82,7 @@ AREA_RULES: tuple[tuple[str, str], ...] = (
     ("/jobs", "publish"),
     ("/analytics", "analytics"),
     ("/api/sheet-exports", "analytics"),
+    ("/api/social", "social"),
     ("/profiles", "profiles"),
 )
 
@@ -101,6 +102,8 @@ AREA_PERMISSIONS: dict[tuple[str, str], str] = {
     ("analytics", _WRITE): perms.PUBLISH_WRITE,
     ("profiles", _READ): perms.PROFILES_READ,
     ("profiles", _WRITE): perms.PROFILES_WRITE,
+    ("social", _READ): perms.SOCIAL_READ,
+    ("social", _WRITE): perms.SOCIAL_WRITE,
 }
 
 _MUTATING_METHODS = frozenset({"POST", "PUT", "PATCH", "DELETE"})
