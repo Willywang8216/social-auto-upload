@@ -422,7 +422,16 @@ def approve_draft(conn: sqlite3.Connection, draft_id: int, approved_by: str) -> 
     return get_draft(conn, draft_id) or draft
 
 
-def claim_draft(conn: sqlite3.Connection, draft_id: int) -> bool:
+CLAIM_STALE_SECONDS = 600
+
+
+def claim_draft(
+    conn: sqlite3.Connection,
+    draft_id: int,
+    *,
+    now: datetime | None = None,
+    stale_after_seconds: int = CLAIM_STALE_SECONDS,
+) -> bool:
     """Take exclusive ownership of an approved draft for one send attempt.
 
     Two gunicorn workers can receive the same "send" click. The capability, the
@@ -430,11 +439,22 @@ def claim_draft(conn: sqlite3.Connection, draft_id: int) -> bool:
     thing that must be atomic is the transition into flight: a conditional
     UPDATE returns rowcount 1 for exactly one caller, and every other caller
     sees 0 and must not touch the provider.
+
+    A claim older than ``stale_after_seconds`` can be taken over. A worker that
+    dies mid-send must not strand the draft in ``sending`` forever, and a text
+    reply or DM finishes in seconds, so ten minutes is evidence of a dead claim
+    rather than of a slow one.
     """
 
+    moment = now or datetime.now(UTC)
+    stale_before = now_iso(moment - timedelta(seconds=max(0, int(stale_after_seconds))))
     cursor = conn.execute(
-        "UPDATE social_drafts SET state = 'sending', updated_at = ? WHERE id = ? AND state = 'approved'",
-        (now_iso(), int(draft_id)),
+        """
+        UPDATE social_drafts SET state = 'sending', updated_at = ?
+         WHERE id = ?
+           AND (state = 'approved' OR (state = 'sending' AND updated_at < ?))
+        """,
+        (now_iso(moment), int(draft_id), stale_before),
     )
     conn.commit()
     return int(cursor.rowcount or 0) == 1

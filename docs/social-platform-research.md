@@ -37,8 +37,11 @@ Consequence: the window is computed as `last_inbound_at + 24h`; a closed window 
 human-agent window can be recorded explicitly (`social_windows.human_agent_until`), and
 only then does the payload carry `messaging_type=MESSAGE_TAG, tag=HUMAN_AGENT`.
 
-App Review is a deployment fact, not a code fact: when Instagram rejects the call, the
-adapter surfaces `NEEDS_APP_REVIEW`/`TRANSPORT_ERROR` rather than pretending to queue.
+App Review is a deployment fact, not a code fact. When Instagram rejects the call, the
+adapter raises, `approval.send` records the draft as `failed`, and the API answers
+`TRANSPORT_ERROR` (502) with the provider's message. The matrix still carries
+`dm_requires_app_review` so an operator knows why it may fail; nothing in the code
+pretends the message was queued.
 
 ## Dcard — no public API · **verified (absence)**
 

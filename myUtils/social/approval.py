@@ -164,7 +164,17 @@ def send(
     if thread is None:
         raise LookupError(f"unknown thread {draft['thread_id']}")
 
-    if not store.claim_draft(conn, draft_id):
+    account = _account_row(conn, int(thread["account_id"]))
+    # Preflight is a decision, not a claim: it runs before the draft leaves
+    # 'approved', so a spent allowance leaves a retryable draft instead of one
+    # stranded in 'sending'.
+    try:
+        window = preflight(conn, draft, account_id=int(account["id"]), now=now)
+    except (Unsupported, NeedsHumanAgent, NeedsAppReview) as exc:
+        _record_blocked(conn, draft, int(account["id"]), exc, draft_id)
+        raise
+
+    if not store.claim_draft(conn, draft_id, now=now):
         # Another worker took it between the state check and now. Re-read: if it
         # already went out, answer with that result instead of sending twice.
         current = store.get_draft(conn, draft_id) or draft
@@ -179,13 +189,6 @@ def send(
                 },
             }
         raise NotApproved(f"draft {draft_id} is already being sent")
-
-    account = _account_row(conn, int(thread["account_id"]))
-    try:
-        window = preflight(conn, draft, account_id=int(account["id"]), now=now)
-    except (Unsupported, NeedsHumanAgent, NeedsAppReview) as exc:
-        _record_blocked(conn, draft, int(account["id"]), exc, draft_id)
-        raise
 
     capability = capability_for(draft["platform"])
     tag = capability.dm_window_tag if window.get("reason") == "human_agent" else None

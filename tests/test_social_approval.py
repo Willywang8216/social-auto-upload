@@ -183,7 +183,10 @@ def test_claim_is_exclusive_so_two_workers_cannot_both_send(conn):
 def test_a_draft_already_in_flight_is_refused_not_resent(conn):
     thread_id = _thread(conn)
     draft_id = _draft(conn, thread_id, kind="reply", platform="facebook")
-    conn.execute("UPDATE social_drafts SET state = 'sending' WHERE id = ?", (draft_id,))
+    conn.execute(
+        "UPDATE social_drafts SET state = 'sending', updated_at = ? WHERE id = ?",
+        (store.now_iso(NOW), draft_id),
+    )
     conn.commit()
     with pytest.raises(NotApproved):
         approval.send(
@@ -193,3 +196,30 @@ def test_a_draft_already_in_flight_is_refused_not_resent(conn):
             transport=lambda *a, **k: pytest.fail("must not send while in flight"),
             now=NOW,
         )
+
+
+def test_a_spent_allowance_leaves_the_draft_retryable(conn, monkeypatch):
+    """A refusal before the claim must not leave the draft stuck in 'sending'."""
+
+    monkeypatch.setenv("SAU_SOCIAL_DM_DAILY_CAP", "0")
+    thread_id = _thread(conn, platform="facebook", inbound_hours_ago=1)
+    draft_id = _draft(conn, thread_id, kind="dm", platform="facebook")
+    with pytest.raises(RateLimited):
+        approval.send(
+            conn,
+            draft_id,
+            approved_by="willy",
+            transport=lambda *a, **k: pytest.fail("must not send once the cap is spent"),
+            now=NOW,
+        )
+    state = store.get_draft(conn, draft_id)["state"]
+    assert state == "approved", f"a spent allowance must leave the draft retryable, not {state!r}"
+
+
+def test_a_dead_claim_is_taken_over_but_a_fresh_one_is_not(conn):
+    thread_id = _thread(conn)
+    draft_id = _draft(conn, thread_id, kind="reply", platform="facebook")
+    store.approve_draft(conn, draft_id, "willy")
+    assert store.claim_draft(conn, draft_id, now=NOW) is True
+    assert store.claim_draft(conn, draft_id, now=NOW) is False
+    assert store.claim_draft(conn, draft_id, now=NOW + timedelta(minutes=11)) is True

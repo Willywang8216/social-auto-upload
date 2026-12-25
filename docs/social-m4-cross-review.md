@@ -52,6 +52,9 @@ manual adversarial pass done while wiring the tests.
 | 1 | A refusal raised by `preflight()` (closed window, unsupported platform) happened *before* the `try` that records refusals, so the draft stayed `approved` and the operator saw no reason | `_record_blocked()` is now called for preflight refusals too; test asserts `state == "blocked"` |
 | 2 | The Instagram DM adapter omitted `messaging_type`; only Facebook set it | `ig_messaging.py` sets `RESPONSE`, or `MESSAGE_TAG` + tag when a human-agent window is recorded |
 | 3 | Two workers could both pass the `state == "approved"` check and both call the provider | `store.claim_draft()` conditional UPDATE; loser returns the stored result or `NOT_APPROVED` |
+| 4 | `preflight()` ran *after* the claim, so a spent daily allowance left the draft stuck in `sending` — unretryable, and never recorded as a refusal | preflight now runs before the claim; `test_a_spent_allowance_leaves_the_draft_retryable` |
+| 5 | A worker dying mid-send stranded the draft in `sending` forever | `claim_draft()` takes over a claim older than 600 s (`CLAIM_STALE_SECONDS`); `test_a_dead_claim_is_taken_over_but_a_fresh_one_is_not` |
+| 6 | The panel shipped an "open publish center" button that called `shell.openExternal` without declaring that permission, so it always failed | replaced with the URL as plain text; the dead handler is gone |
 
 ## Residual risk (stated, not hidden)
 
@@ -63,7 +66,8 @@ the audit line (`outcome=sent` never written) is what makes the gap visible.
 
 ## Verification of this document's claims
 
-- `tests/test_social_approval.py` — 16 tests, including the claim, window, human-agent tag,
-  daily cap and idempotent re-send cases (`16 passed`).
+- `tests/test_social_approval.py` + `tests/test_social_capabilities.py` — 18 tests
+  (11 approval, 7 capability), including the claim, stale-claim takeover, window,
+  human-agent tag, daily cap and idempotent re-send cases (`18 passed`).
 - `tests/test_route_authorization.py` — 24 tests, including the exhaustive route→permission
   table (`24 passed` after regenerating `reports/route-authorization-matrix.csv`).
