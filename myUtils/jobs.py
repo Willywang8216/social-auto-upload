@@ -40,6 +40,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Callable, Iterable, Iterator, Sequence
 
+from myUtils import content_rating, stage_timing
 from myUtils.account_identity import canonical_account_key, canonical_account_keys
 from myUtils.secret_redaction import is_secret_key
 from utils.conf_defaults import BASE_DIR, default_db_path
@@ -187,7 +188,8 @@ def _connect(db_path: Path | None = None, *, must_exist: bool = False) -> Iterat
 def _transaction(db_path: Path | None = None, *, must_exist: bool = False) -> Iterator[sqlite3.Connection]:
     connection = _connect(db_path, must_exist=True) if must_exist else _connect(db_path)
     with connection as conn:
-        conn.execute("BEGIN IMMEDIATE")
+        with stage_timing.measure('lock_wait'):
+            conn.execute("BEGIN IMMEDIATE")
         try:
             yield conn
             conn.commit()
@@ -359,10 +361,16 @@ def _claimable_clause(now: str) -> tuple[str, list]:
     ``sau_core.contract``; this function remains as the call site the worker,
     the tests and ``has_claimable_targets`` already use.
     """
-    return contract.claimable_clause(now)
+    clause, params = contract.claimable_clause(now)
+    # SQLite cannot infer a rowid lookup from concatenation. Add only a
+    # redundant index hint; the contract still checks the exact original ref.
+    reference = "('campaign_post:' || cp.id) = publish_job_targets.file_ref"
+    lookup = 'cp.id = CAST(substr(publish_job_targets.file_ref,15) AS INTEGER)'
+    return clause.replace(reference, f'({lookup} AND {reference})'), params
 
 
-def _eligible_targets(conn: sqlite3.Connection, now: str, excluded_accounts=(), *, prepare_ahead_seconds: float = 0):
+def _eligible_targets(conn: sqlite3.Connection, now: str, excluded_accounts=(), *,
+                      prepare_ahead_seconds: float = 0, enforce_policy: bool = False):
     """Due work plus a bounded warming window for implementation-owned sources."""
     excluded_accounts = tuple(excluded_accounts)
     account_keys = canonical_account_keys(conn, excluded_accounts)
@@ -389,6 +397,16 @@ def _eligible_targets(conn: sqlite3.Connection, now: str, excluded_accounts=(), 
                 "json_extract(checkpoint_json,'$.admission.mode')=? ELSE 0 END")
         clause = f"({clause}) OR ({warm})"
         params.extend([now, now, _after_seconds(prepare_ahead_seconds, now=now), PROSPECTIVE_ADMISSION_MODE])
+    # Warming and dispatch share the same campaign fence. A receipt poll
+    # has no new external effect and must still be allowed to finish.
+    blocked = (*contract.BLOCKED_CAMPAIGN_STATES, 'cancelled', 'failed')
+    clause = f'''({clause}) AND (status='awaiting_delivery' OR NOT EXISTS (
+        SELECT 1 FROM campaign_posts cp JOIN campaigns c ON c.id=cp.campaign_id
+         WHERE cp.id=CAST(substr(publish_job_targets.file_ref,15) AS INTEGER)
+           AND publish_job_targets.file_ref=('campaign_post:' || cp.id)
+           AND c.status IN ({contract.sql_in(blocked)})))'''
+    gate = {}
+    touched = None
     cursor = conn.execute(
         f"SELECT * FROM publish_job_targets WHERE {clause} "
         "ORDER BY COALESCE(julianday(schedule_at), 0), id", params,
@@ -398,16 +416,40 @@ def _eligible_targets(conn: sqlite3.Connection, now: str, excluded_accounts=(), 
         if not predecessor_confirmed(conn, row):
             continue
         account_key = key(row["account_ref"])
-        if account_key not in held:
-            held.add(account_key)
-            yield row
+        if account_key in held:
+            continue
+        if enforce_policy and row['status'] != TARGET_AWAITING_DELIVERY:
+            job_id = row['job_id']
+            if job_id not in gate:
+                job = conn.execute('SELECT platform,payload_json FROM publish_jobs WHERE id=?',
+                                   (job_id,)).fetchone()
+                if job is None:
+                    continue
+                try:
+                    payload = json.loads(job[1] or '{}')
+                except ValueError:
+                    payload = None
+                gate[job_id] = (job[0], payload)
+            platform, payload = gate[job_id]
+            if platform in NSFW_RESTRICTED_PLATFORMS and not _media_allowed(
+                    payload, row['file_ref'], _decode_checkpoint(row['checkpoint_json']), preparing=True):
+                continue
+            if DAILY_PUBLISH_CAP > 0:
+                if touched is None:
+                    touched = _account_content_keys(conn, now)
+                bucket = touched.get(str(row['account_ref'] or ''), set())
+                if len(bucket) >= DAILY_PUBLISH_CAP and _content_key(row['file_ref'], job_id) not in bucket:
+                    continue
+        held.add(account_key)
+        yield row
 
 
 def has_claimable_targets(*, db_path: Path | None = None, prepare_ahead_seconds: float = 0) -> bool:
     """Whether due work or bounded owned preparation has an unleased account."""
     duration = min(_seconds(prepare_ahead_seconds), PREPARATION_WARM_SECONDS)
     with _connect(db_path) as conn:
-        return next(_eligible_targets(conn, _now_iso(), prepare_ahead_seconds=duration), None) is not None
+        return next(_eligible_targets(conn, _now_iso(), prepare_ahead_seconds=duration,
+                                      enforce_policy=True), None) is not None
 
 
 def _row_to_job(row: sqlite3.Row) -> Job:
@@ -823,6 +865,56 @@ def get_target(target_id: int, *, db_path: Path | None = None) -> Target:
     return _row_to_target(row)
 
 
+def block_deleted_account_targets(conn, refs: list[str]) -> None:
+    """Fence unavailable destinations in the caller's account deletion transaction."""
+    if not refs:
+        return
+    placeholders = ','.join('?' for _ in refs)
+    clause = f'account_ref IN ({placeholders})'
+    if conn.execute(f'SELECT id FROM publish_job_targets WHERE {clause} '
+                    "AND status IN ('running','awaiting_delivery','needs_review') LIMIT 1", refs).fetchone():
+        raise ValueError('Resolve or cancel active/uncertain deliveries before deleting this account')
+    affected = conn.execute(
+        "UPDATE publish_job_targets SET status='blocked', error_category='account_missing', "
+        "last_error='Destination account was deleted; select an explicit replacement', "
+        'lease_owner=NULL,lease_token=NULL,lease_expires_at=NULL,next_attempt_at=NULL '
+        f"WHERE {clause} AND status IN ('pending','retrying','blocked') RETURNING job_id", refs,
+    ).fetchall()
+    for job_id in sorted({row[0] for row in affected}):
+        _recount_job(conn, job_id)
+
+
+def install_prepared_checkpoint(conn, target, checkpoint: str) -> None:
+    """Only install after the validated recovery reset, never over another generation."""
+    changed = conn.execute(
+        "UPDATE publish_job_targets SET checkpoint_json=? WHERE id=? AND job_id=? AND status='pending' "
+        'AND lease_token IS NULL AND checkpoint_json IS ?',
+        (checkpoint, target['id'], target['job_id'], target['checkpoint_json']),
+    ).rowcount
+    if changed != 1:
+        raise ValueError('Recovery target changed while installing prepared parts')
+
+
+def apply_planned_shift(conn, change) -> bool:
+    """Do not silently move a different slot, terminal success or a receipt poll."""
+    if change.status not in {TARGET_PENDING, TARGET_RETRYING, TARGET_FAILED, TARGET_BLOCKED}:
+        return False
+    row = conn.execute(
+        'SELECT checkpoint_json,delivery_state,schedule_at FROM publish_job_targets '
+        'WHERE id=? AND job_id=? AND status=? AND account_ref=? AND lease_token IS NULL',
+        (change.target_id, change.job_id, change.status, change.account_ref),
+    ).fetchone()
+    if not row or _recovery_has_submission_evidence(row[0], row[1]) or not row[2]:
+        return False
+    if _utc_datetime(row[2]).replace(microsecond=0) != _utc_datetime(change.original):
+        return False
+    return conn.execute(
+        'UPDATE publish_job_targets SET schedule_at=? WHERE id=? AND job_id=? AND status=? '
+        'AND account_ref=? AND schedule_at=? AND checkpoint_json IS ? AND delivery_state IS ? AND lease_token IS NULL',
+        (change.new, change.target_id, change.job_id, change.status, change.account_ref, row[2], row[0], row[1]),
+    ).rowcount == 1
+
+
 def cancel_job(job_id: int, *, db_path: Path | None = None) -> Job:
     """Cancel further processing, atomically fencing every nonterminal target.
 
@@ -842,6 +934,8 @@ def cancel_job(job_id: int, *, db_path: Path | None = None) -> Job:
             """
             UPDATE publish_job_targets
             SET status = ?, finished_at = ?, next_attempt_at = NULL,
+                error_category = COALESCE(NULLIF(trim(error_category), ''), 'operator_cancelled'),
+                last_error = COALESCE(NULLIF(trim(last_error), ''), 'Operator cancelled the publish job'),
                 lease_owner = NULL, lease_token = NULL, lease_expires_at = NULL
             WHERE job_id = ? AND status NOT IN (?, ?, ?)
             """,
@@ -862,32 +956,69 @@ DAILY_PUBLISH_CAP = int(os.environ.get("SAU_DAILY_PUBLISH_CAP", "2") or 0)
 
 #: Platforms whose terms forbid nudity. NSFW media must never be claimed for them,
 #: whatever the account selection did at submission time.
-NSFW_RESTRICTED_PLATFORMS = frozenset({"instagram", "facebook", "threads", "youtube", "tiktok"})
+NSFW_RESTRICTED_PLATFORMS = content_rating.NSFW_RESTRICTED_PLATFORMS
 
 
 def _payload_rating(payload: dict) -> str:
     """Rating of the media this payload would publish; fails closed to ``nsfw``."""
-    from myUtils import content_rating
-    # An explicit operator label is authoritative: ``content_rating`` can only
-    # force NSFW from the filename, and a genuinely SFW post whose file is not
-    # tagged would otherwise be refused forever on the restrictive platforms.
-    labelled = str(payload.get("contentRating") or payload.get("sfwFlag") or "").strip().lower()
-    if labelled in {content_rating.RATING_SFW, content_rating.RATING_NSFW}:
-        return labelled
-    artifacts = payload.get("artifacts") or []
-    paths = [str(item.get("local_path") or "") for item in artifacts if isinstance(item, dict)]
+    if not isinstance(payload, dict):
+        return 'nsfw'
+    if any(str(payload.get(name) or '').strip().lower() == 'nsfw' for name in ('contentRating', 'sfwFlag')):
+        return 'nsfw'
+    artifacts = payload.get('artifacts', [])
+    if not isinstance(artifacts, list) or any(not isinstance(a, dict) for a in artifacts):
+        return 'nsfw'
+    paths = [str(item.get('local_path') or '') for item in artifacts]
     if not paths:
-        return "unlabelled"
-    try:
-        return content_rating.rating_for_media(paths)
-    except Exception:  # noqa: BLE001 - an unreadable rating must not publish
-        return "nsfw"
+        return 'unlabelled'
+    return content_rating.rating_for_media(paths)
 
 
 def _nsfw_platform_blocked(platform: str, rating: str) -> bool:
     """True when this rating must not go to this platform."""
-    return (str(rating).strip().lower() == "nsfw"
+    return (str(rating).strip().lower() != 'sfw'
             and str(platform or "").strip().lower() in NSFW_RESTRICTED_PLATFORMS)
+
+
+def _media_allowed(payload, file_ref, checkpoint, *, preparing=False):
+    """A claim to resolve an opaque reference is not approval to publish."""
+    if not isinstance(payload, dict) or not isinstance(checkpoint, dict):
+        return False
+    replacement = checkpoint.get('payload', {})
+    if not isinstance(replacement, dict):
+        return False
+    if _payload_rating(payload) == 'nsfw':
+        return False
+    rating = _payload_rating({**payload, **replacement}) if replacement else _payload_rating(payload)
+    if rating != 'unlabelled':
+        return rating == 'sfw'
+    ref = str(file_ref or '')
+    if ref in ('text', 'text-only'):
+        return True
+    if ref.startswith(('file:', 'campaign_post:')) or not Path(ref).suffix:
+        admission = checkpoint.get('admission') or {}
+        return (preparing and isinstance(admission, dict) and
+                admission.get('mode') == PROSPECTIVE_ADMISSION_MODE)
+    return content_rating.rating_for_filename(ref) == 'sfw'
+
+
+def dispatch_hold(target, platform, payload, *, db_path):
+    """Recheck ownership after slow preparation. Call only for a new submission."""
+    from myUtils.delivery import LeaseLost
+    with _connect(db_path, must_exist=True) as conn:
+        if _running_target(conn, target.id, target.lease_token) is None:
+            raise LeaseLost('Delivery ownership changed before dispatch')
+        if target.file_ref.startswith('campaign_post:'):
+            current = conn.execute(
+                "SELECT c.status FROM campaign_posts cp JOIN campaigns c ON c.id=cp.campaign_id "
+                "WHERE cp.id=CAST(substr(?,15) AS INTEGER) AND ?=('campaign_post:' || cp.id)",
+                (target.file_ref, target.file_ref),
+            ).fetchone()
+            if current is None or current[0] in (*contract.BLOCKED_CAMPAIGN_STATES, 'cancelled', 'failed'):
+                return 'Campaign is not dispatchable; review its current state'
+    if platform in NSFW_RESTRICTED_PLATFORMS and not _media_allowed(payload, target.file_ref, {}):
+        return 'Unverified or restricted media; check the approved file classification'
+    return None
 
 
 def _content_key(file_ref, job_id) -> str:
@@ -966,41 +1097,10 @@ def claim_next_targets(
         now = _now_iso()
         expires = _after_seconds(duration, now=now)
         rows = []
-        touched = _account_content_keys(conn, now)
-        cap = DAILY_PUBLISH_CAP
-        gate: dict = {}
-
-        def _job_gate(job_id):
-            """(platform, rating) for a job, looked up once per claim batch."""
-            if job_id not in gate:
-                found = conn.execute(
-                    "SELECT platform, payload_json FROM publish_jobs WHERE id = ?", (job_id,)
-                ).fetchone()
-                if found is None:
-                    gate[job_id] = None
-                else:
-                    try:
-                        payload = json.loads(found[1] or "{}")
-                    except ValueError:
-                        payload = {}
-                    gate[job_id] = (found[0], _payload_rating(payload))
-            return gate[job_id]
-
-        candidates = _eligible_targets(conn, now, excluded_accounts, prepare_ahead_seconds=warm_duration)
+        candidates = _eligible_targets(conn, now, excluded_accounts, prepare_ahead_seconds=warm_duration,
+                                       enforce_policy=True)
         try:
             for row in candidates:
-                info = _job_gate(row["job_id"])
-                if info and _nsfw_platform_blocked(info[0], info[1]):
-                    # NSFW never reaches a platform that forbids it; leave the row for review.
-                    continue
-                account = str(row["account_ref"] or "")
-                key = _content_key(row["file_ref"], row["job_id"])
-                bucket = touched.setdefault(account, set())
-                # A content already publishing for this account may finish its
-                # fan-out; a *new* content only fits while that account is under cap.
-                if key not in bucket and cap > 0 and len(bucket) >= cap:
-                    continue
-                bucket.add(key)
                 rows.append(row)
                 if len(rows) == limit:
                     break
@@ -2091,6 +2191,8 @@ def cancel_target(
             raise ValueError(f"Cannot cancel target {target_id} in status {row['status']}")
         conn.execute(
             "UPDATE publish_job_targets SET status = ?, finished_at = ?, next_attempt_at = NULL, "
+            "error_category = COALESCE(NULLIF(trim(error_category), ''), 'operator_cancelled'), "
+            "last_error = COALESCE(NULLIF(trim(last_error), ''), 'Operator cancelled the publish target'), "
             "lease_owner = NULL, lease_token = NULL, lease_expires_at = NULL "
             "WHERE id = ? AND status = ?",
             (TARGET_CANCELLED, _now_iso(), target_id, row["status"]),
@@ -2210,7 +2312,8 @@ def aggregate_job_state(
 def _recount_job(conn: sqlite3.Connection, job_id: int, *, allow_reopen: bool = False) -> None:
     """Recount inside the caller's transaction; never commit it independently."""
     if not conn.in_transaction:
-        conn.execute("BEGIN IMMEDIATE")
+        with stage_timing.measure('lock_wait'):
+            conn.execute("BEGIN IMMEDIATE")
     job = conn.execute("SELECT status, finished_at FROM publish_jobs WHERE id = ?", (job_id,)).fetchone()
     if job is None:
         return
@@ -2461,8 +2564,7 @@ def _owned_part_admission(conn, spec, workspace_id, files, source_admission):
     if not paths <= by_path.keys():
         raise ValueError("Prepared artifact lacks outside-transaction byte verification")
     selected = tuple(by_path[path] for path in sorted(paths))
-    spec.payload["_publishAdmissionVersion"] = admission.ADMISSION_VERSION
-    spec.payload["publishReadiness"] = {"ready": True, "phase": "ready", "reasonCode": "ready"}
+    admission.project_readiness(spec.payload, facts, selected)
     digest, facts_json = admission._digest(admission._spec_intent(spec)), admission._json(facts)
     snapshot = admission.AdmissionSnapshot(digest, workspace_id, facts_json, selected,
                                           admission._seal(digest, workspace_id, facts_json, selected))
@@ -2581,7 +2683,7 @@ def install_owned_publication(snapshot: OwnedPreparationSnapshot, *, db_path: Pa
                 checkpoint.update(preparation_generation=snapshot.generation,
                     preparation_history=_prior_target_history(row), payload=part,
                     admission={**checkpoint["admission"], "mode": "validate_only"},
-                    readiness={"ready": True, "phase": "ready", "stage": "ready", "reasonCode": "ready", "nextSlot": slot})
+                    readiness={**part['publishReadiness'], 'stage': 'ready', 'nextSlot': slot})
                 text, _ = _merge_checkpoint(row["checkpoint_json"], checkpoint)
                 changed = conn.execute("UPDATE publish_job_targets SET file_ref=?,schedule_at=?,status='pending',checkpoint_json=?,lease_owner=NULL,lease_token=NULL,lease_expires_at=NULL,next_attempt_at=NULL "
                     "WHERE id=? AND status='running' AND lease_token=? AND checkpoint_json=?",
@@ -2595,7 +2697,7 @@ def install_owned_publication(snapshot: OwnedPreparationSnapshot, *, db_path: Pa
                 target_id = conn.execute("SELECT id FROM publish_job_targets WHERE job_id=?", (sibling.id,)).fetchone()[0]
                 text, _ = _merge_checkpoint(conn.execute("SELECT checkpoint_json FROM publish_job_targets WHERE id=?", (target_id,)).fetchone()[0],
                     {"preparation_generation": snapshot.generation, "preparation_origin_target_id": row["id"],
-                     "readiness": {"ready": True, "phase": "ready", "stage": "ready", "reasonCode": "ready", "nextSlot": slot}})
+                     'readiness': {**part['publishReadiness'], 'stage': 'ready', 'nextSlot': slot}})
                 conn.execute("UPDATE publish_job_targets SET checkpoint_json=? WHERE id=?", (text, target_id))
             installed.append(_row_to_target(conn.execute("SELECT * FROM publish_job_targets WHERE id=?", (target_id,)).fetchone()))
         _recount_job(conn, row["job_id"])

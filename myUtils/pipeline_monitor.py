@@ -26,6 +26,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import math
 import os
 import re
 import shutil
@@ -36,12 +37,15 @@ import urllib.request
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from myUtils.publish_health import publish_health_snapshot, safe_text
+from myUtils.publish_health import _date, publish_health_snapshot, safe_text, supply_inventory
 
 REPO = Path(__file__).resolve().parent.parent
 DEFAULT_DB = Path(os.environ.get("SAU_DB_PATH") or (REPO / "db" / "database.db"))
 STATE_PATH = REPO / "logs" / "pipeline-monitor-state.json"
 HEALTH_URL = os.environ.get("SAU_HEALTH_URL", "http://127.0.0.1:5409/readyz")
+DISK_WARN_PCT = 75.0
+DISK_CRIT_PCT = 85.0
+WATCH_STALE_MIN = 20.0
 
 
 def _load_dotenv() -> None:
@@ -141,7 +145,7 @@ def _check_overdue(conn: sqlite3.Connection, overdue_min: int) -> list[str]:
     return _publishing_problems(snapshot).get("overdue", [])
 
 
-def _check_disk(path: Path, *, warn_pct: float = 75.0, crit_pct: float = 85.0) -> list[str]:
+def _check_disk(path: Path, *, warn_pct: float = DISK_WARN_PCT, crit_pct: float = DISK_CRIT_PCT) -> list[str]:
     """Warn before the disk fills: a full disk breaks publishing *silently*.
 
     On 2026-10-21 the box hit 99% (Docker build cache + service images) and
@@ -154,16 +158,13 @@ def _check_disk(path: Path, *, warn_pct: float = 75.0, crit_pct: float = 85.0) -
     try:
         if hasattr(os, "statvfs"):
             stats = os.statvfs(str(path))
+            total = stats.f_blocks * stats.f_frsize
+            free = stats.f_bavail * stats.f_frsize
         else:
             usage = shutil.disk_usage(path)
-            used_pct = 100.0 * usage.used / usage.total if usage.total else 0.0
-            if used_pct < warn_pct:
-                return []
-            return [f"disk {used_pct:.0f}% full ({usage.free/1e9:.1f} GB free) — publishing is at risk"]
+            total, free = usage.total, usage.free
     except OSError as exc:
         return [safe_text(f"cannot stat disk: {exc}")]
-    total = stats.f_blocks * stats.f_frsize
-    free = stats.f_bavail * stats.f_frsize
     if total <= 0:
         return []
     used_pct = 100.0 * (total - free) / total
@@ -343,97 +344,113 @@ def _check_offload(repo: Path) -> list[str]:
     return ["no completed offload run found in offload.log"]
 
 
-def _check_inbox_health(inbox: Path, stale_min: float) -> list[str]:
-    health_path = inbox / ".watch-health.json"
+def _watch_data(path: Path, max_bytes: int = 64 * 1024) -> dict:
+    """Only read watcher metadata locally. Never include raw state in reports."""
     try:
-        health = json.loads(health_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return [f"inbox watcher never reported health ({health_path} missing)"]
-    last = float(health.get("last_success_epoch") or 0)
-    if not last:
-        return ["inbox watcher has no successful scan recorded"]
-    age_min = (time.time() - last) / 60
+        if not path.is_file() or path.is_symlink():
+            return {}
+        with path.open('rb') as stream:
+            data = stream.read(max_bytes + 1)
+        obj = json.loads(data) if len(data) <= max_bytes else None
+        return obj if isinstance(obj, dict) else {}
+    except (OSError, ValueError, RecursionError):
+        return {}
+
+
+def _check_inbox_health(inbox: Path, stale_min: float, *, health=None) -> list[str]:
+    if health is None:
+        health = _watch_data(inbox / '.watch-health.json')
+    if not health:
+        return ['inbox watcher health missing or unreadable']
+    last = health.get('last_success_epoch')
+    if type(last) not in (int, float) or not 0 < last < 253402300800:
+        return ['inbox watcher has no valid successful scan recorded']
+    age_min = (_now().replace(tzinfo=timezone.utc).timestamp() - last) / 60
+    if age_min < 0:
+        return ['inbox watcher successful scan is in the future']
     if age_min > stale_min:
-        return [f"inbox watcher last succeeded {age_min:.0f} min ago"]
+        return [f'inbox watcher last succeeded {age_min:.0f} min ago']
     return []
 
 
-def _inbox_backlog(inbox: Path) -> tuple[int, int] | None:
-    """(ready, pending) from the watcher's own health file, or None if unknown.
-
-    Intake cannot be called stalled when nothing was ever handed to it: an empty
-    inbox makes "no campaign created" the correct outcome, not a fault. On
-    2026-12-23 the watcher was healthy with ready=0 pending=0 while this check
-    mailed a pipeline fault every 12 hours.
-    """
-    try:
-        health = json.loads((inbox / ".watch-health.json").read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
-        return None
-    try:
-        return int(health.get("ready") or 0), int(health.get("pending") or 0)
-    except (TypeError, ValueError):
-        return None
+def _brands(item: dict) -> list[str]:
+    ids = item.get('profileIds') or [item.get('profileId')]
+    if isinstance(ids, list):
+        valid = {value for value in ids if type(value) is int and 0 < value < 2**63}
+        if valid:
+            return [f'profile {value}' for value in sorted(valid)]
+    # Pending entries have only the watcher's persona. Do not echo arbitrary
+    # state strings (topics, paths, error text) into operator alerts.
+    persona = item.get('persona')
+    return [persona if persona in ('nw', 'sw', 'both', 'teaching', 'msl') else 'unassigned']
 
 
 def _check_intake(conn: sqlite3.Connection, inbox: Path, *, stale_hours: float = 48.0,
-                  idle_days: float = 30.0) -> list[str]:
-    """Intake is a producer too: silence is a finding only when there is input.
+                  idle_days: float = 30.0, health=None, information=None) -> list[str]:
+    """Age actual waiting items, not the last campaign on an unrelated brand.
 
-    On 2026-12-11 the last campaign had been created three days earlier and
-    nothing noticed; the queue simply drained. That is the case worth mailing:
-    material is waiting in the inbox and no campaign came out of it. An operator
-    who has uploaded nothing gets no page, and after a month of an empty inbox
-    one nudge says so without implying the code is broken.
+    A fresh heartbeat is required. Counts without creation times are inventory,
+    not proof of a stall. A long explicit veto window overrides the normal SLA.
     """
-    row = conn.execute("SELECT MAX(created_at) FROM campaigns").fetchone()
-    last = str(row[0] or "") if row else ""
-    if not last:
-        return []
-    try:
-        created = datetime.fromisoformat(last.replace("Z", "+00:00"))
-    except ValueError:
-        return []
-    if created.tzinfo is None:
-        created = created.replace(tzinfo=timezone.utc)
-    age_hours = (datetime.now(timezone.utc) - created).total_seconds() / 3600
-    backlog = _inbox_backlog(inbox)
-    if backlog is None:
-        # No proof the inbox is empty, so keep the original unconditional rule.
-        if age_hours > stale_hours:
-            return [f"intake has created no campaign in {age_hours / 24:.1f} days (last {last})"]
-        return []
-    ready, pending = backlog
-    if ready or pending:
-        if age_hours > stale_hours:
-            return [f"intake has created no campaign in {age_hours / 24:.1f} days (last {last}) "
-                    f"while {ready + pending} inbox item(s) wait: ready={ready} pending={pending}"]
-        return []
-    if age_hours > float(idle_days) * 24:
-        return [f"inbox has been empty for {age_hours / 24:.1f} days (ready=0 pending=0): "
-                f"intake is idle, not failing; upload material to resume (last campaign {last})"]
-    return []
+    if health is None:
+        health = _watch_data(inbox / '.watch-health.json')
+        if _check_inbox_health(inbox, WATCH_STALE_MIN, health=health):
+            return []
+    now = _now()
+    state = _watch_data(inbox / 'state.json', 16 * 1024 * 1024)
+    overdue = {}
+    inventory = {}
+    for kind in ('ready', 'pending'):
+        items = state.get(kind)
+        inventory[kind] = len(items) if isinstance(items, list) else health.get(kind)
+        if not isinstance(items, list):
+            continue
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            entered = _date(item.get('createdAt') or item.get('at'))
+            deadline = _date(item.get('autoPublishAt'))
+            if item.get('autoPublishAt') and (not deadline or deadline >= now):
+                continue
+            entered = entered or deadline
+            if not entered or (now - entered).total_seconds() <= stale_hours * 3600:
+                continue
+            for brand in _brands(item):
+                count, oldest = overdue.get((brand, kind), (0, entered))
+                overdue[brand, kind] = count + 1, min(oldest, entered)
+
+    if information is not None and all(type(n) is int and n >= 0 for n in inventory.values()):
+        if any(inventory.values()):
+            information.append(f"inbox ready={inventory['ready']} pending={inventory['pending']}")
+        else:
+            last = _date(conn.execute('SELECT MAX(datetime(created_at)) FROM campaigns').fetchone()[0])
+            if last and (now - last).total_seconds() > idle_days * 86400:
+                information.append(f'inbox empty; idle, not failing (last campaign {_iso(last)}Z)')
+            else:
+                information.append('inbox empty; no input waiting')
+
+    return [f'{brand}: {count} overdue {kind} inbox item(s); oldest {_iso(oldest)}Z'
+            for (brand, kind), (count, oldest) in sorted(overdue.items(), key=lambda pair: pair[1][1])]
 
 
 def _check_runway(conn: sqlite3.Connection, *, min_days: float = 7.0,
-                  rate_window_days: float = 90.0) -> list[str]:
-    """Days of supply: queued targets divided by the sustained publish rate.
+                  rate_window_days: float = 90.0, queue: dict | None = None) -> list[str]:
+    """Verified inventory / historical throughput, not an estimate of delivery.
 
-    `_check_intake` answers "has anything new arrived?". This answers "how long
-    can we keep publishing?", which is the question that actually matters once a
-    backlog has been drained. 2026-12-22: 156 queued at 25.9/day = 6.0 days.
-
-    An empty queue is reported by `_check_intake`, not here.
+    Include legacy successes in the workload baseline, not in confirmed delivery.
+    Empty input is not a fault. Unusable queued work is not an empty inbox.
     """
-    pending = conn.execute(
-        "SELECT COUNT(*) FROM publish_job_targets WHERE status IN ('pending','retrying')"
-    ).fetchone()[0]
+    now = _now()
+    if queue is None:
+        queue = supply_inventory(conn, now)
+    pending, verified = queue['supplyCandidates'], queue['verifiedSupply']
     if not pending:
         return []
     window = max(float(rate_window_days), 1.0)
     published = conn.execute(
         "SELECT COUNT(*) FROM publish_job_targets WHERE status='succeeded' "
-        "AND julianday(finished_at) >= julianday('now') - ?", (window,)
+        "AND julianday(finished_at) BETWEEN julianday(?) - ? AND julianday(?)",
+        (now.isoformat(), window, now.isoformat()),
     ).fetchone()[0]
     if not published:
         # No measurable rate: "days of supply" is undefined, and a stalled
@@ -441,9 +458,9 @@ def _check_runway(conn: sqlite3.Connection, *, min_days: float = 7.0,
         # would report a runway for a brand-new or idle installation.
         return []
     rate = published / window
-    days = pending / rate
+    days = verified / rate
     if days < float(min_days):
-        return [f"runway {days:.1f} days: {pending} queued at {rate:.1f}/day "
+        return [f"runway {days:.1f} days: {verified} verified of {pending} queued at {rate:.1f}/day "
                 f"(threshold {float(min_days):.0f} days)"]
     return []
 
@@ -492,6 +509,10 @@ def _publishing_problems(snapshot) -> dict[str, list[str]]:
             f"{snapshot.worker_health.get('maxAgeSeconds', 90)} seconds"]
     if snapshot.totals.get("accountsNeedingReconnect"):
         problems["account-reconnect"] = [f"{snapshot.totals['accountsNeedingReconnect']} accounts need reconnect"]
+        for account in snapshot.accounts_needing_reconnect[:5]:
+            problems['account-reconnect'].append(
+                f"profile {account['profileId']}: {account['platform']} account #{account['id']} flagged; "
+                'verify, reconnect or disable in account settings')
     if snapshot.totals.get("accountConfigIssues"):
         problems["account-config"] = [f"{snapshot.totals['accountConfigIssues']} accounts have invalid configuration"]
     return {area: items[:6] for area, items in problems.items()}
@@ -504,11 +525,21 @@ def _bounded_problems(problems) -> dict[str, list[str]]:
 
 def collect_problems(db: Path, repo: Path, inbox: Path, *, overdue_min: int = 45,
                      failed_minutes: int = 120, review_hours: int = 24,
-                     watch_stale_min: float = 20) -> dict[str, list[str]]:
+                     watch_stale_min: float = WATCH_STALE_MIN, disk_warn: float = DISK_WARN_PCT,
+                     disk_crit: float = DISK_CRIT_PCT, information: list[str] | None = None,
+                     check_credentials: bool = False) -> dict[str, list[str]]:
     problems: dict[str, list[str]] = {}
     health = _check_healthz()
     if health:
         problems["app"] = [health]
+    watcher = _watch_data(inbox / '.watch-health.json')
+    inbox_problems = _check_inbox_health(inbox, watch_stale_min, health=watcher)
+    if inbox_problems:
+        problems['inbox-watcher'] = inbox_problems
+    else:
+        quarantined = watcher.get('quarantined')
+        if type(quarantined) is int and quarantined > 0:
+            problems['inbox-quarantine'] = [f'{quarantined} quarantined inbox item(s); review source and reason']
     if not db.exists():
         problems["database"] = [f"missing database {db}"]
         return _bounded_problems(problems)
@@ -519,6 +550,14 @@ def collect_problems(db: Path, repo: Path, inbox: Path, *, overdue_min: int = 45
             snapshot = publish_health_snapshot(db, failure_window_hours=failed_minutes / 60,
                                                stale_threshold_minutes=overdue_min)
             problems.update(_publishing_problems(snapshot))
+            runway = _check_runway(conn, queue=snapshot.queue)
+            if runway:
+                problems['runway'] = runway
+            if information is not None:
+                for row in snapshot.supply['windows']:
+                    information.append(
+                        f"profile {row['profileId']} {row['hours']}h: {row['ready']} verified of {row['scheduled']} "
+                        f"scheduled; {row['missingMedia']} missing media, {row['awaitingDelivery']} awaiting delivery")
         except (sqlite3.Error, OSError, ValueError) as exc:
             # A broken target snapshot must not hide an independent prep fault.
             problems["database"] = [safe_text(f"publish health unavailable: {type(exc).__name__}: {exc}")]
@@ -528,17 +567,16 @@ def collect_problems(db: Path, repo: Path, inbox: Path, *, overdue_min: int = 45
         routing = _check_routing(conn)
         if routing:
             problems["language-routing"] = routing
-        intake = _check_intake(conn, inbox)
-        if intake:
-            problems["intake"] = intake
-        runway = _check_runway(conn)
-        if runway:
-            problems["runway"] = runway
+        if not inbox_problems:
+            intake = _check_intake(conn, inbox, health=watcher, information=information)
+            if intake:
+                problems['intake'] = intake
         # The canary alerts on the credential transition itself; adding its
         # findings to `problems` would mail the same failure every 15 minutes.
         try:
-            from myUtils import credential_health
-            credential_health.run_sweep(db)
+            if check_credentials:
+                from myUtils import credential_health
+                credential_health.run_sweep(db)
         except (sqlite3.Error, OSError, ValueError, TypeError) as exc:
             problems.setdefault("ops-checks", []).append(
                 safe_text(f"credential check unavailable: {type(exc).__name__}: {exc}"))
@@ -547,7 +585,7 @@ def collect_problems(db: Path, repo: Path, inbox: Path, *, overdue_min: int = 45
     finally:
         if conn is not None:
             conn.close()
-    disk = _check_disk(repo)
+    disk = _check_disk(repo, warn_pct=disk_warn, crit_pct=disk_crit)
     if disk:
         problems["disk"] = disk
     # A disk-full episode heals itself, so the percentage check above can read
@@ -562,9 +600,6 @@ def collect_problems(db: Path, repo: Path, inbox: Path, *, overdue_min: int = 45
     offload = _check_offload(repo)
     if offload:
         problems["offload"] = offload
-    inbox_problems = _check_inbox_health(inbox, watch_stale_min)
-    if inbox_problems:
-        problems["inbox-watcher"] = inbox_problems
     return _bounded_problems(problems)
 
 
@@ -581,7 +616,6 @@ def _render(problems: dict[str, list[str]]) -> tuple[str, str]:
 
 
 def main(argv: list[str] | None = None) -> int:
-    _load_dotenv()
     ap = argparse.ArgumentParser(description="SAU pipeline monitor")
     ap.add_argument("--db", type=Path, default=DEFAULT_DB)
     ap.add_argument("--repo", type=Path, default=REPO)
@@ -589,12 +623,19 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--overdue-min", type=int, default=45)
     ap.add_argument("--failed-minutes", type=int, default=120)
     ap.add_argument("--review-hours", type=int, default=24)
-    ap.add_argument("--watch-stale-min", type=float, default=20)
-    ap.add_argument("--disk-warn", type=float, default=85.0)
-    ap.add_argument("--disk-crit", type=float, default=92.0)
+    ap.add_argument('--watch-stale-min', type=float, default=WATCH_STALE_MIN)
+    ap.add_argument('--disk-warn', type=float, default=DISK_WARN_PCT)
+    ap.add_argument('--disk-crit', type=float, default=DISK_CRIT_PCT)
     ap.add_argument("--cooldown", type=int, default=3600)
     ap.add_argument("--status", action="store_true", help="print, never alert")
     args = ap.parse_args(argv)
+    if not 0 < args.disk_warn < args.disk_crit <= 100:
+        ap.error('expected 0 < --disk-warn < --disk-crit <= 100')
+    if not math.isfinite(args.watch_stale_min) or args.watch_stale_min <= 0:
+        ap.error('--watch-stale-min must be finite and positive')
+    if not args.status:
+        _load_dotenv()
+    information = []
 
     problems = collect_problems(
         args.db, args.repo, args.inbox,
@@ -602,7 +643,12 @@ def main(argv: list[str] | None = None) -> int:
         failed_minutes=args.failed_minutes,
         review_hours=args.review_hours,
         watch_stale_min=args.watch_stale_min,
+        disk_warn=args.disk_warn, disk_crit=args.disk_crit,
+        information=information if args.status else None, check_credentials=not args.status,
     )
+    # Keep the machine-readable problem map and exit status free of idle notices.
+    for notice in information:
+        print(safe_text(notice), file=sys.stderr)
     problems = _bounded_problems(problems)
     payload = dict(problems)
     print(json.dumps(payload, ensure_ascii=False, indent=2) if payload else "healthy")

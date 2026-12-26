@@ -72,23 +72,22 @@ def _int_arg(name: str, default: int | None = None) -> int | None:
         return default
 
 
-def _profile_id(payload: dict | None = None) -> int | None:
-    payload = payload or {}
-    for source in (payload, request.args):
-        for key in ("profile_id", "profileId"):
-            value = source.get(key)
-            if value not in (None, ""):
-                try:
-                    return int(value)
-                except (TypeError, ValueError):
-                    return None
-    slug = payload.get("profile") or request.args.get("profile")
-    if not slug:
+def _profile_id() -> int | None:
+    raw = [v for key in ('profile_id', 'profileId', 'profile') for v in request.args.getlist(key)]
+    if not raw:
         return None
+    if len(raw) != 1 or not raw[0].strip():
+        raise ValueError('choose one valid profile or omit the filter')
+    is_slug = 'profile' in request.args
+    if not is_slug and not raw[0].isdecimal():
+        raise ValueError('invalid profile id')
     conn = _connect()
     try:
-        row = conn.execute("SELECT id FROM profiles WHERE slug = ?", (str(slug),)).fetchone()
-        return int(row["id"]) if row else None
+        row = conn.execute('SELECT id FROM profiles WHERE slug=?' if is_slug else
+                           'SELECT id FROM profiles WHERE id=?', (raw[0].strip(),)).fetchone()
+        if not row:
+            raise LookupError('unknown profile')
+        return int(row['id'])
     finally:
         conn.close()
 
@@ -144,7 +143,10 @@ def social_capabilities():
 
 @social_bp.route("/api/social/accounts", methods=["GET"])
 def social_accounts():
-    profile_id = _profile_id()
+    try:
+        profile_id = _profile_id()
+    except (ValueError, LookupError) as exc:
+        return _translate(exc)
     conn = _connect()
     try:
         rows = store.list_accounts(conn, profile_id=profile_id)
@@ -163,7 +165,10 @@ def social_accounts():
 
 @social_bp.route("/api/social/inbox", methods=["GET"])
 def social_inbox():
-    profile_id = _profile_id()
+    try:
+        profile_id = _profile_id()
+    except (ValueError, LookupError) as exc:
+        return _translate(exc)
     platform = request.args.get("platform") or None
     limit = _int_arg("limit", 50) or 50
     conn = _connect()
@@ -294,7 +299,9 @@ def _send(kind: str, permission: str | None):
             return _fail(404, "NOT_FOUND", f"unknown draft {draft_id}")
         if draft["kind"] != kind:
             return _fail(400, "BAD_REQUEST", f"draft {draft_id} is a {draft['kind']}, not a {kind}")
-        result = approval.send(conn, int(draft_id), approved_by=payload.get("approved_by"))
+        expected = {k: v for k, v in payload.items() if k.startswith('expected_')}
+        result = approval.send(conn, int(draft_id), approved_by=payload.get('approved_by'),
+                               expected=expected, expected_kind=kind)
         return _ok(result)
     except Exception as exc:  # noqa: BLE001 - translated to a status code
         return _translate(exc)

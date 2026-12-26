@@ -16,6 +16,7 @@ import contextlib
 import importlib.util
 import io
 import sqlite3
+import sys
 import tempfile
 import unittest
 from datetime import datetime, timedelta, timezone
@@ -30,6 +31,15 @@ from tests.legacy_queue import enqueue_legacy_job
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 flask_available = importlib.util.find_spec("flask") is not None
+
+
+def setUpModule():
+    # The CLI and legacy uploaders import conf directly. Never depend on the
+    # Publish Center tests having installed a fake conf first.
+    if 'conf' not in sys.modules:
+        from utils import conf_defaults
+        sys.modules['conf'] = conf_defaults
+        unittest.addModuleCleanup(sys.modules.pop, 'conf', None)
 
 
 class ScheduleShiftTestCase(unittest.TestCase):
@@ -65,7 +75,7 @@ class ScheduleShiftTestCase(unittest.TestCase):
         )
         target_id = jobs.list_targets(job.id, db_path=self.db_path)[0].id
         if status is not None:
-            with sqlite3.connect(str(self.db_path)) as conn:
+            with contextlib.closing(sqlite3.connect(str(self.db_path))) as conn, conn:
                 conn.execute(
                     "UPDATE publish_job_targets SET status = ? WHERE id = ?",
                     (status, target_id),
@@ -73,7 +83,7 @@ class ScheduleShiftTestCase(unittest.TestCase):
         return target_id
 
     def _schedules(self) -> dict[int, str | None]:
-        with sqlite3.connect(str(self.db_path)) as conn:
+        with contextlib.closing(sqlite3.connect(str(self.db_path))) as conn:
             return {
                 row[0]: row[1]
                 for row in conn.execute(
@@ -387,3 +397,9 @@ class ShiftApiTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_protected_only_filter_does_not_expand_to_pending():
+    for status in ('running', 'awaiting_delivery', 'succeeded', 'cancelled', 'unknown'):
+        allowed, _ = ss._effective_statuses(ss.ShiftScope(statuses=(status,)))
+        assert allowed == []

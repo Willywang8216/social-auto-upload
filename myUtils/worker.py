@@ -37,7 +37,7 @@ from typing import Any, Awaitable, Callable, Protocol
 
 from utils.conf_defaults import BASE_DIR
 from sau_core import adapters, routing
-from myUtils import jobs, platform_limits
+from myUtils import jobs, platform_limits, stage_timing
 from myUtils import campaign_prep
 from myUtils import campaigns as campaign_store
 from myUtils import media_remote_storage
@@ -957,7 +957,7 @@ class PublishWorker:
                 self._prep_owner,
                 lease_minutes=self._config.prep_lease_minutes,
                 db_path=self._db_path,
-            ):
+            ), stage_timing.measure("prep"):
                 result = await asyncio.to_thread(
                     self._prep_runner, campaign, self._db_path
                 )
@@ -1094,8 +1094,9 @@ class PublishWorker:
                 if not await self._try_sociamonials_fallback(target, "Resume original provider receipt", log):
                     raise delivery.DeliveryUnknown("Original receipt provider is unavailable for reconciliation")
                 return
-            result = self._executor(job.platform, payload, target)
-            outcome = await result if inspect.isawaitable(result) else result
+            with stage_timing.measure("poll"):
+                result = self._executor(job.platform, payload, target)
+                outcome = await result if inspect.isawaitable(result) else result
             if isinstance(outcome, (PreparationCompleted, PreparationDeferred)):
                 raise delivery.DeliveryUnknown("Receipt polling returned preparation instead of delivery proof")
             if delivery.state(payload).get("provider_receipt", {}).get("status") != "delivered":
@@ -1109,7 +1110,8 @@ class PublishWorker:
         if "provider_budget_baseline" not in current:
             delivery.checkpoint(payload, provider_budget_baseline=0 if current.get("recovery_generation") or current.get("preparation_generation") else max(0, target.attempts - 1))
         try:
-            return await asyncio.to_thread(_prepare_target_prerequisites, target, job, payload, db_path=self._db_path, backup=backup)
+            with stage_timing.measure("prep"):
+                return await asyncio.to_thread(_prepare_target_prerequisites, target, job, payload, db_path=self._db_path, backup=backup)
         except (delivery.LeaseLost, delivery.DeliveryUnknown, media_restore.PrerequisiteUnavailable, MediaRestoreError):
             raise
         except publish_admission.AdmissionError as exc:
@@ -1205,18 +1207,23 @@ class PublishWorker:
                     if await self._try_sociamonials_fallback(target, "Configured Sociamonials route", log):
                         return
                     raise sociamonials_fallback.SociamonialsNotConfigured("Configured Sociamonials route is unavailable")
+                hold = jobs.dispatch_hold(target, job.platform, payload, db_path=self._db_path)
+                if hold:
+                    self._transition(target, jobs.mark_target_needs_review, hold)
+                    return
                 cookie_x = job.platform == "twitter" and (profile_registry.effective_auth_type(
                     (account.config or {}) if account else {}, getattr(account, "auth_type", None), "twitter") or "cookie") == "cookie"
                 payload["_defer_native_create_budget"] = bool(self._executor is default_executor and cookie_x and _x_browser_adapted())
                 if not payload["_defer_native_create_budget"]:
                     _begin_native_publish_attempt(payload, target)
                 log.info("target claimed; starting execution")
-                result = self._executor(job.platform, payload, target)
-                if inspect.isawaitable(result):
-                    outcome = await result if self._executor is default_executor else await asyncio.wait_for(
-                        result, timeout=TARGET_EXECUTION_TIMEOUT_SECONDS)
-                else:
-                    outcome = result
+                with stage_timing.measure("provider"):
+                    result = self._executor(job.platform, payload, target)
+                    if inspect.isawaitable(result):
+                        outcome = await result if self._executor is default_executor else await asyncio.wait_for(
+                            result, timeout=TARGET_EXECUTION_TIMEOUT_SECONDS)
+                    else:
+                        outcome = result
                 if isinstance(outcome, (PreparationCompleted, PreparationDeferred)):
                     # An owned preparation-only executor has released back to
                     # PENDING/retrying; a normal return is NOT delivery success.
@@ -1494,17 +1501,22 @@ class PublishWorker:
                 prepared = await self._prepare_before_dispatch(target, job, payload, backup=True)
                 if isinstance(prepared, (PreparationCompleted, PreparationDeferred)):
                     return True  # Released for preparation, NOT delivery success.
+            hold = jobs.dispatch_hold(target, job.platform, payload, db_path=self._db_path)
+            if hold:
+                self._transition(target, jobs.mark_target_needs_review, hold)
+                return True  # reviewed hold, never a provider success
             delivery.begin_route_attempt(payload, "sociamonials", max_attempts=self._config.retry.max_attempts)
         for artifact in payload.get("artifacts") or []:
             if isinstance(artifact, dict) and artifact.get("public_url"):
                 artifact["public_url"] = _normalise_artifact_url(str(artifact["public_url"]))
         try:
-            result = await asyncio.to_thread(
-                sociamonials_fallback.publish_via_sociamonials,
-                platform=job.platform, account=account, payload=payload,
-                media_paths=_fallback_media_paths(payload), target_id=target.id,
-                settings=settings, idempotency_suffix=None,
-            )
+            with stage_timing.measure("poll" if receipt else "provider"):
+                result = await asyncio.to_thread(
+                    sociamonials_fallback.publish_via_sociamonials,
+                    platform=job.platform, account=account, payload=payload,
+                    media_paths=_fallback_media_paths(payload), target_id=target.id,
+                    settings=settings, idempotency_suffix=None,
+                )
         except sociamonials_fallback.SociamonialsNotConfigured:
             delivery.route_outcome(payload, "sociamonials", "unavailable", "Verified backup is unavailable")
             raise
@@ -2694,6 +2706,7 @@ async def _publish_prepared_tiktok(platform, payload, target, *, account, accoun
         raise ValueError("Prepared TikTok publish requires a structured account")
     from myUtils import tiktok_delivery
     receipt = delivery.receipt_for(payload, "tiktok")
+    first_poll = receipt is None  # retained receipts are timed by _reconcile_target
     if receipt is None:
         result = await asyncio.to_thread(prepared_publishers.publish_tiktok_sync, account, payload)
         _persist_rotated_config(account, result.get("updated_config"), payload=payload)
@@ -2720,7 +2733,8 @@ async def _publish_prepared_tiktok(platform, payload, target, *, account, accoun
     if not access_token:
         raise delivery.DeliveryUnknown("TikTok receipt exists but its credential is unavailable")
     try:
-        response = await asyncio.to_thread(prepared_publishers.fetch_tiktok_publish_status, access_token, publish_id)
+        with stage_timing.measure("poll") if first_poll else contextlib.nullcontext():
+            response = await asyncio.to_thread(prepared_publishers.fetch_tiktok_publish_status, access_token, publish_id)
     except (delivery.LeaseLost, delivery.DeliveryPending, delivery.DeliveryUnknown):
         raise
     except prepared_publishers.PreparedPublishError as exc:

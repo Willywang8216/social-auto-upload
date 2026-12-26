@@ -4,6 +4,7 @@ import {
   buildCampaignPlatformOptions,
   mergeKnownAccounts,
   profileAccountsFor,
+  publishSchedule,
   selectedProfilePlatformLabels,
 } from '../publish-center-logic'
 
@@ -80,5 +81,20 @@ describe('publish-center-logic', () => {
         getPlatformLabel,
       }).map((item) => item.id)
     ).toEqual([2])
+  })
+})
+
+describe('Publish Center schedule in UTC+08:00', () => {
+  const now = Date.parse('2026-01-01T00:00:00Z')
+  const check = startAt => publishSchedule({ mode: 'schedule', startAt }, now)
+  it.each([null, '', 'invalid', '2026-02-29T12:00:00', '2026-01-01T24:00:00', '2026-01-01T07:59:00',
+    '2026-01-01T08:00:00', '2026-04-01T08:01:00', '2026-04-02T08:00:00'])('rejects %s', value => {
+    expect(check(value).error).toBeTruthy()
+    expect(check(value).payload).toBeUndefined()
+  })
+  it('allows 90 days inclusive, translates midnight and ignores stale values only in immediate mode', () => {
+    expect(check('2026-04-01T08:00:00').payload.startAt).toBe('2026-04-01T00:00:00.000Z')
+    expect(check('2026-01-02T00:00').label).toBe('2026-01-02 00:00 (UTC+08:00) → 2026-01-01 16:00 UTC')
+    expect(publishSchedule({ mode: 'now', startAt: 'invalid' }).payload).toEqual({ publishNow: true })
   })
 })

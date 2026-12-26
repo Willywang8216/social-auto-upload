@@ -16,7 +16,8 @@ MODE=interactive LOCAL_FILE="" AUTO_YES=0 VERIFY_ONLY=0 OFFLINE=0 LEGACY_ARCHIVE
 usage() {
   cat <<'HELP'
 Usage: restore.sh [--latest|--list|--file PATH] [--verify-only|--offline] [--yes]
-  --verify-only / --dry-run   Verify checksums, SQLite and an isolated restore only
+  --verify-only              Verify checksums, SQLite and an isolated restore only
+  --dry-run                  Describe the plan only; no list, download or writes
   --offline                  Confirm ALL web/worker/cron/CLI DB writers are stopped
   --yes                      Skip confirmation, not offline/lock/integrity checks
   --legacy-archive            Explicitly accept an old archive without checksums;
@@ -32,7 +33,8 @@ while (( $# )); do
     --list) MODE=list; shift ;;
     --file) LOCAL_FILE="$2"; MODE=file; shift 2 ;;
     --yes) AUTO_YES=1; shift ;;
-    --verify-only|--dry-run) VERIFY_ONLY=1; shift ;;
+    --dry-run) echo 'DRY RUN: would verify checksums and isolated restore; use --verify-only for actual verification'; exit 0 ;;
+    --verify-only) VERIFY_ONLY=1; shift ;;
     --offline) OFFLINE=1; shift ;;
     --legacy-archive) LEGACY_ARCHIVE=1; shift ;;
     -h|--help) usage; exit 0 ;;

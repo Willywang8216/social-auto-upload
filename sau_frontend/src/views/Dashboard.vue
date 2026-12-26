@@ -54,6 +54,8 @@
       </el-col>
     </el-row>
 
+    <SystemHealthCard :profiles="profilesStore.profiles" />
+
     <!-- Credential Expiry Alerts -->
     <div class="section" v-if="hasExpiryAlerts">
       <div class="data-table-card">
@@ -164,6 +166,7 @@ import { materialApi } from '@/api/material'
 import { useAccountStore } from '@/stores/account'
 import { useAppStore } from '@/stores/app'
 import { useProfilesStore } from '@/stores/profiles'
+import SystemHealthCard from '@/components/SystemHealthCard.vue'
 import { SUPPORTED_PLATFORM_TAGS } from '@/utils/platforms'
 import { buildAccountQueueNavigationQuery } from '@/utils/accountQueueRouting'
 

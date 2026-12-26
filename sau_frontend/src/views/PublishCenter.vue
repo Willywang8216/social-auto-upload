@@ -1,5 +1,9 @@
 <template>
   <div class="publish-center">
+    <details @toggle="healthOpen = $event.target.open">
+      <summary>發佈健康與可發量（24 小時／7 天）</summary>
+      <SystemHealthCard v-if="healthOpen" :profiles="profilesStore.profiles" />
+    </details>
     <!-- Header: template controls -->
     <el-card class="pc-card pc-card--header" shadow="never">
       <div class="pc-header-row">
@@ -116,7 +120,7 @@
           <span class="pc-subtle">可複選；每個 profile 會用各自的 AI 設定與系統提示</span>
         </div>
       </template>
-      <el-checkbox-group v-model="selectedProfileIds" @change="onProfileSelectionChanged">
+      <el-checkbox-group v-model="selectedProfileIds">
         <el-checkbox
           v-for="profile in profilesStore.profiles"
           :key="profile.id"
@@ -127,12 +131,13 @@
       </el-checkbox-group>
       <div v-if="selectedProfileIds.length === 0" class="pc-help">尚未選擇任何 profile</div>
       <div v-for="profileId in selectedProfileIds" :key="`accts-${profileId}`" class="pc-profile-accounts">
-        <div class="pc-profile-title">{{ findProfile(profileId)?.name }} 的帳號：</div>
+        <div class="pc-profile-title">{{ findProfile(profileId)?.name }} 的帳號（請自行勾選）：</div>
         <el-checkbox-group v-model="selectedAccountIds">
           <el-checkbox
             v-for="account in accountsForProfile(profileId)"
             :key="account.id"
             :label="account.id"
+            :disabled="needsReconnect(account)"
           >
             <div class="pc-account-option">
               <img
@@ -143,10 +148,15 @@
                 @error="(e) => e.target.style.display = 'none'"
               />
               <span>{{ account.account_name }} ({{ account.platform }})</span>
+              <span v-if="needsReconnect(account)">需由持有人在帳號管理重新連線並驗證，再重選品牌</span>
             </div>
           </el-checkbox>
         </el-checkbox-group>
-        <span v-if="accountsForProfile(profileId).length === 0" class="pc-help">尚未取得此 profile 的帳號</span>
+        <span v-if="accountLoads[profileId] === 'loading'" role="status">正在載入帳號…</span>
+        <span v-else-if="accountLoads[profileId] === 'error'" role="alert">
+          帳號載入失敗 <el-button size="small" @click="loadAccounts(profileId)">重試此品牌</el-button>
+        </span>
+        <span v-else-if="!accountsForProfile(profileId).length" class="pc-help">此品牌沒有啟用的帳號</span>
       </div>
     </el-card>
 
@@ -205,11 +215,25 @@
       </div>
     </el-card>
 
-    <!-- 4. Brief -->
+    <el-card class="pc-card" shadow="never">
+      <template #header><div class="pc-section-header"><h3>4. 排程</h3></div></template>
+      <el-radio-group v-model="schedule.mode">
+        <el-radio label="now">立即發佈</el-radio>
+        <el-radio label="schedule">排程發佈</el-radio>
+      </el-radio-group>
+      <div v-if="schedule.mode === 'schedule'" class="pc-mt-8">
+        <el-date-picker v-model="schedule.startAt" type="datetime" placeholder="首則貼文時間（UTC+08:00）"
+          format="YYYY-MM-DD HH:mm" value-format="YYYY-MM-DD[T]HH:mm:00" style="width: 280px" />
+        <span class="pc-subtle pc-ml-8">UTC+08:00，未來 90 天內。單媒體拆分每則間隔 {{ STAGGER_MINUTES }} 分鐘。</span>
+        <p role="status">{{ timing.error || timing.label }}</p>
+      </div>
+    </el-card>
+
+    <!-- Brief -->
     <el-card class="pc-card" shadow="never">
       <template #header>
         <div class="pc-section-header">
-          <h3>4. 貼文簡介</h3>
+          <h3>5. 貼文簡介</h3>
           <span class="pc-subtle">告訴 AI 這篇貼文要傳達什麼</span>
         </div>
       </template>
@@ -223,20 +247,20 @@
         <el-button
           type="primary"
           :loading="generating"
-          :disabled="!canGeneratePreviews"
+          :disabled="!canGeneratePreviews || submitting"
           @click="generatePreviews"
         >
           生成各帳號草稿
         </el-button>
-        <span v-if="!canGeneratePreviews" class="pc-help">請先選擇至少一個 profile 與帳號</span>
+        <span class="pc-help" role="status">{{ previewError || inputError || '變更素材、品牌、帳號、選項、排程或簡介會清除草稿，請重新生成。' }}</span>
       </div>
     </el-card>
 
-    <!-- 5. Per-profile drafts -->
+    <!-- Per-profile drafts -->
     <el-card v-if="previews.length > 0" class="pc-card" shadow="never">
       <template #header>
         <div class="pc-section-header">
-          <h3>5. 各帳號草稿</h3>
+          <h3>6. 各帳號草稿</h3>
           <span class="pc-subtle">可逐一編輯，或點選「重新生成」要求 AI 改寫</span>
         </div>
       </template>
@@ -261,6 +285,7 @@
               <el-button
                 size="small"
                 :loading="regeneratingKey === draftKey(profile.profileId, account.accountId)"
+                :disabled="!!regeneratingKey || submitting"
                 @click="regenerateAccount(profile, account)"
               >
                 重新生成
@@ -366,31 +391,35 @@
       </el-collapse>
     </el-card>
 
-    <!-- 6. Schedule -->
-    <el-card class="pc-card" shadow="never">
-      <template #header>
-        <div class="pc-section-header">
-          <h3>6. 排程</h3>
-        </div>
-      </template>
-      <el-radio-group v-model="schedule.mode">
-        <el-radio label="now">立即發佈</el-radio>
-        <el-radio label="schedule">排程發佈</el-radio>
-      </el-radio-group>
-      <div v-if="schedule.mode === 'schedule'" class="pc-mt-8">
-        <el-date-picker
-          v-model="schedule.startAt"
-          type="datetime"
-          placeholder="選擇首則貼文時間"
-          format="YYYY-MM-DD HH:mm"
-          value-format="YYYY-MM-DDTHH:mm:00"
-          style="width: 280px"
-        />
-        <span class="pc-subtle pc-ml-8">
-          後續單媒體拆分貼文會自動 +{{ STAGGER_MINUTES }} 分鐘
-        </span>
+    <el-dialog :model-value="!!approval" title="確認本次發佈內容" width="min(640px, 95vw)"
+      @update:model-value="open => { if (!open) approval = null }">
+      <div v-if="approval" class="pc-recap">
+        <strong>{{ approval.time }}</strong>
+        <p>素材（依序）：</p>
+        <ol><li v-for="(name, i) in approval.media" :key="i">{{ name }}</li></ol>
+        <p>簡介：{{ approval.payload.brief || '—' }}</p>
+        <p>處理：{{ approval.processing }}</p>
+        <section v-for="profile in approval.profiles" :key="profile.profileId">
+          <strong>{{ profile.profileName }} #{{ profile.profileId }} · 分級：{{ profile.contentRating || '未知' }}</strong>
+          <div v-for="account in profile.accounts" :key="account.accountId" class="pc-profile-accounts">
+            <strong>{{ account.platform }} · {{ account.accountName }} #{{ account.accountId }}</strong>
+            <p v-if="account.draft.title">{{ account.draft.title }}</p>
+            <p>{{ account.draft.message || '（無說明文字）' }}</p>
+            <p v-if="account.draft.hashtags?.length">{{ account.draft.hashtags }}</p>
+            <p v-if="account.draft.firstComment">第一則留言：{{ account.draft.firstComment }}</p>
+            <p v-if="account.platform === 'telegram'">Chats：{{ account.draft.chatIds?.join?.('、') || '帳號預設' }}</p>
+            <p v-if="account.platform === 'reddit'">Subreddits：{{ account.draft.subreddits?.join?.('、') || '帳號預設' }}</p>
+            <p v-if="account.platform === 'tiktok'">TikTok：{{ tiktokSummary(approval.payload.tiktokPostSettings[account.accountId]) }}</p>
+            <p v-if="!account.supportsMultiMedia && approval.media.length > 1">拆分 {{ approval.media.length }} 則，每 {{ STAGGER_MINUTES }} 分鐘一則</p>
+          </div>
+        </section>
       </div>
-    </el-card>
+      <template #footer>
+        <span v-if="timing.error" role="alert">{{ timing.error }}</span>
+        <el-button @click="approval = null">返回修改</el-button>
+        <el-button type="primary" :disabled="!canSubmit" @click="submitAfterTiktokReview">確認並送出</el-button>
+      </template>
+    </el-dialog>
 
     <!-- 7. Publish -->
     <el-card class="pc-card pc-card--footer" shadow="never">
@@ -409,7 +438,7 @@
           placement="top"
         >
           <el-button :loading="submitting" type="success" size="large" :disabled="!canSubmit" @click="submit">
-            {{ schedule.mode === 'now' ? '立即發佈' : '送出排程' }}
+            {{ schedule.mode === 'now' ? '核對立即發佈內容' : '核對排程內容' }}
           </el-button>
         </el-tooltip>
         <el-button size="large" :disabled="submitting" @click="resetForm">取消</el-button>
@@ -503,6 +532,7 @@
     <!-- TikTok Review Modal -->
     <TikTokReviewModal
       v-if="tiktokReviewAccountId"
+      :key="tiktokReviewAccountId"
       v-model:visible="tiktokReviewVisible"
       :creator-info="tiktokCreatorInfo[tiktokReviewAccountId] || null"
       :account-avatar="getAccountAvatar(tiktokReviewAccountId)"
@@ -535,7 +565,9 @@
 
 <script setup>
 import { computed, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
-import { ElMessage, ElMessageBox } from 'element-plus'
+import { ElMessage } from 'element-plus'
+import SystemHealthCard from '@/components/SystemHealthCard.vue'
+import { matchesPreview, publishSchedule } from '@/utils/publish-center-logic'
 import { UploadFilled } from '@element-plus/icons-vue'
 
 import { useProfilesStore } from '@/stores/profiles'
@@ -558,6 +590,7 @@ const STAGGER_MINUTES = 5
 const profilesStore = useProfilesStore()
 const templatesStore = usePublishTemplatesStore()
 const jobsStore = useJobsStore()
+const healthOpen = ref(false)
 const submitPublication = createPublishSubmitter((payload) => publishCenterApi.submit(payload, { silentError: true }))
 
 const uploadAction = buildApiUrl('/upload')
@@ -634,6 +667,9 @@ const isTiktokSandbox = computed(() => {
   }
   return false
 })
+watch(isTiktokSandbox, sandbox => {
+  if (sandbox) options.tiktokDirectPost = true
+}, { flush: 'sync' })
 
 const brief = ref('')
 const previews = ref([]) // [{profileId, profileName, accounts: [...]}]
@@ -642,6 +678,15 @@ const generating = ref(false)
 const regeneratingKey = ref(null)
 
 const schedule = reactive({ mode: 'now', startAt: null })
+const clock = ref(Date.now())
+const timing = computed(() => publishSchedule(schedule, clock.value))
+const previewError = ref('')
+const approval = ref(null)
+let revision = 0
+let previewVersion = 0
+let mediaVersion = 0
+let libraryVersion = 0
+let clockTimer
 
 const submitting = ref(false)
 const submitResult = ref(null)
@@ -670,6 +715,8 @@ const tiktokReviewVisible = ref(false)
 const tiktokReviewAccountId = ref(null)
 const tiktokReviewPublishing = ref(false)
 const tiktokCreatorInfoLoading = ref(false)
+const reviewedTiktok = new Set()
+const creatorRequests = new Map()
 
 function ensureTiktokSettings(accountId) {
   if (!tiktokPostSettings[accountId]) {
@@ -688,7 +735,8 @@ function ensureTiktokSettings(accountId) {
 }
 
 function updateTiktokReviewField(field, value) {
-  if (tiktokReviewAccountId.value) {
+  if (tiktokReviewVisible.value && tiktokReviewAccountId.value) {
+    if (field !== 'consentChecked') tiktokPostSettings[tiktokReviewAccountId.value].consentChecked = false
     ensureTiktokSettings(tiktokReviewAccountId.value)
     tiktokPostSettings[tiktokReviewAccountId.value][field] = value
     // Auto-switch privacy if branded content + SELF_ONLY
@@ -700,10 +748,8 @@ function updateTiktokReviewField(field, value) {
 
 async function openTiktokReview(accountId) {
   ensureTiktokSettings(accountId)
-  // Set title from brief if not already set
-  if (!tiktokPostSettings[accountId].title && brief.value) {
-    tiktokPostSettings[accountId].title = brief.value.slice(0, 150)
-  }
+  // Inline settings consent never substitutes for the per-creator review.
+  tiktokPostSettings[accountId].consentChecked = false
   tiktokReviewAccountId.value = accountId
   tiktokReviewVisible.value = true
   // Always fetch fresh creator info when opening the modal (TikTok requirement)
@@ -711,15 +757,17 @@ async function openTiktokReview(accountId) {
   try {
     await fetchSingleTiktokCreatorInfo(accountId)
   } finally {
-    tiktokCreatorInfoLoading.value = false
+    if (tiktokReviewAccountId.value === accountId && !creatorRequests.has(accountId)) tiktokCreatorInfoLoading.value = false
   }
 }
 
 async function onTiktokReviewPublish() {
+  const id = tiktokReviewAccountId.value
+  if (!tiktokReviewVisible.value || tiktokCreatorInfoLoading.value || tiktokReviewPublishing.value || !canSubmit.value
+    || !tiktokCreatorInfo[id] || tiktokCreatorInfo[id]._error || !tiktokPostSettings[id]?.consentChecked) return
   tiktokReviewPublishing.value = true
   try {
-    // Mark current account as reviewed
-    const reviewedAccountId = tiktokReviewAccountId.value
+    reviewedTiktok.add(id)
     tiktokReviewVisible.value = false
 
     // Check if there are more unreviewed TikTok accounts
@@ -728,8 +776,7 @@ async function onTiktokReviewPublish() {
       // Open review for next account
       await openTiktokReview(nextAccountId)
     } else {
-      // All accounts reviewed, submit
-      await submitAfterTiktokReview()
+      showRecap()
     }
   } finally {
     tiktokReviewPublishing.value = false
@@ -741,8 +788,7 @@ function getNextUnreviewedTiktokAccount() {
     const accounts = profileAccountCache[profileId] || []
     for (const account of accounts) {
       if (account.platform === 'tiktok' && selectedAccountIds.value.includes(account.id)) {
-        const settings = tiktokPostSettings[account.id]
-        if (!settings?.consentChecked) {
+        if (!reviewedTiktok.has(account.id)) {
           return account.id
         }
       }
@@ -824,10 +870,19 @@ function stopTracking() {
 
 onBeforeUnmount(() => {
   trackingDisposed = true
+  clearInterval(clockTimer)
+  previewVersion++
+  mediaVersion++
+  libraryVersion++
+  accountRequests.clear()
+  creatorRequests.clear()
   stopTracking()
 })
 
 onMounted(async () => {
+  clockTimer = setInterval(() => {
+    if (schedule.mode === 'schedule') clock.value = Date.now()
+  }, 1000)
   submitResult.value = lastSubmission()
   trackSubmission()
   try {
@@ -931,36 +986,63 @@ function invalidateTiktokReviewState() {
   }
 }
 
-async function onProfileSelectionChanged() {
-  for (const profileId of selectedProfileIds.value) {
-    if (!profileAccountCache[profileId]) {
-      try {
-        const accounts = await profilesStore.fetchAccountsForProfile(profileId, { enabled: true })
-        profileAccountCache[profileId] = accounts || []
-        // default-select all enabled accounts
-        for (const account of accounts || []) {
-          if (!selectedAccountIds.value.includes(account.id)) {
-            selectedAccountIds.value.push(account.id)
-          }
-        }
-      } catch (err) {
-        profileAccountCache[profileId] = []
-      }
-    }
-  }
-  // Fetch TikTok creator info for newly selected accounts
-  await fetchTiktokCreatorInfo()
+const accountLoads = reactive({})
+const accountRequests = new Map()
+let selectionVersion = 0
+
+function needsReconnect(account) {
+  return [true, 1, '1', 'true'].includes(account.config?._needsReconnect ?? account.needsReconnect)
 }
 
-async function fetchTiktokCreatorInfo() {
+function loadAccounts(id) {
+  if (!selectedProfileIds.value.includes(id)) return
+  if (accountRequests.has(id)) return accountRequests.get(id)
+  accountLoads[id] = 'loading'
+  const request = Promise.resolve().then(() => profilesStore.fetchAccountsForProfile(id, { enabled: true }, { cache: false }))
+    .then(rows => {
+      if (accountRequests.get(id) !== request) return
+      if (!Array.isArray(rows)) throw new Error('Invalid accounts')
+      profileAccountCache[id] = rows.filter(a => a?.id && a.enabled !== false && a.enabled !== 0
+        && (a.profileId ?? a.profile_id ?? id) === id)
+      accountLoads[id] = 'loaded'
+    }).catch(() => {
+      if (accountRequests.get(id) === request) accountLoads[id] = 'error'
+    }).finally(() => {
+      if (accountRequests.get(id) === request) accountRequests.delete(id)
+    })
+  accountRequests.set(id, request)
+  return request
+}
+
+function eligibleIds(ids) {
+  const eligible = selectedProfileIds.value.flatMap(accountsForProfile).filter(a => !needsReconnect(a)).map(a => a.id)
+  return [...new Set(ids.filter(id => eligible.includes(id)))]
+}
+
+function onProfileSelectionChanged() {
+  selectionVersion++
+  for (const id of Object.keys(accountLoads)) {
+    if (selectedProfileIds.value.some(selected => String(selected) === id)) continue
+    accountRequests.delete(Number(id))
+    delete accountLoads[id]
+    delete profileAccountCache[id]
+  }
+  selectedAccountIds.value = eligibleIds(selectedAccountIds.value)
+  for (const id of selectedProfileIds.value) {
+    if (!accountLoads[id]) loadAccounts(id)
+  }
+}
+watch(selectedProfileIds, onProfileSelectionChanged, { deep: true, flush: 'sync' })
+
+function fetchTiktokCreatorInfo() {
   for (const profileId of selectedProfileIds.value) {
     const accounts = profileAccountCache[profileId] || []
     for (const account of accounts) {
       if (account.platform === 'tiktok' && selectedAccountIds.value.includes(account.id)) {
         const accountId = account.id
         ensureTiktokSettings(accountId)
-        if (!tiktokCreatorInfo[accountId]) {
-          await fetchSingleTiktokCreatorInfo(accountId)
+        if (!tiktokCreatorInfo[accountId] && !creatorRequests.has(accountId)) {
+          fetchSingleTiktokCreatorInfo(accountId)
         }
       }
     }
@@ -969,14 +1051,18 @@ async function fetchTiktokCreatorInfo() {
 
 // Always fetch fresh creator info (for modal use - no caching)
 async function fetchSingleTiktokCreatorInfo(accountId) {
+  const token = Symbol()
+  creatorRequests.set(accountId, token)
+  let info
   try {
     const resp = await tiktokApi.getCreatorInfo(accountId)
-    tiktokCreatorInfo[accountId] = resp?.data || resp || {}
-    return tiktokCreatorInfo[accountId]
-  } catch (err) {
-    tiktokCreatorInfo[accountId] = { _error: err?.message || 'Failed to fetch creator info' }
-    return tiktokCreatorInfo[accountId]
+    info = resp?.data || resp || { _error: '無法取得 TikTok 資訊' }
+  } catch {
+    info = { _error: '無法取得 TikTok 資訊' }
   }
+  if (creatorRequests.get(accountId) !== token) return
+  creatorRequests.delete(accountId)
+  if (selectedAccountIds.value.includes(accountId)) tiktokCreatorInfo[accountId] = info
 }
 
 function removeMedia(index) {
@@ -998,6 +1084,7 @@ async function handleFileSelect(uploadFile) {
     return
   }
 
+  const version = mediaVersion
   uploadingFiles.push({ name: file.name, percent: 0 })
 
   try {
@@ -1208,6 +1295,7 @@ async function handleFileSelect(uploadFile) {
     }
 
     // Add to media files list
+    if (version !== mediaVersion) return
     mediaFiles.value.push({ path: key, name: file.name, size: file.size, publicUrl: public_url })
 
     const idx = uploadingFiles.findIndex(f => f.name === file.name)
@@ -1216,6 +1304,7 @@ async function handleFileSelect(uploadFile) {
     if (isVideo(file.name)) fetchVideoDuration(key)
 
   } catch (err) {
+    if (version !== mediaVersion) return
     ElMessage.error(`上傳失敗: ${err.message}`)
     const idx = uploadingFiles.findIndex(f => f.name === file.name)
     if (idx !== -1) uploadingFiles.splice(idx, 1)
@@ -1257,11 +1346,16 @@ function onUploadProgress(event, file) {
 }
 
 async function openMaterialLibrary() {
+  const version = ++libraryVersion
+  materialsList.value = []
+  selectedMaterials.value = []
   materialLibraryVisible.value = true
   try {
     const response = await materialApi.getAllMaterials()
+    if (version !== libraryVersion) return
     materialsList.value = response?.data || []
   } catch (err) {
+    if (version !== libraryVersion) return
     materialsList.value = []
   }
 }
@@ -1295,9 +1389,21 @@ function addMaterialsFromLibrary() {
   materialLibraryVisible.value = false
 }
 
-const canGeneratePreviews = computed(
-  () => selectedProfileIds.value.length > 0 && selectedAccountIds.value.length > 0
-)
+const targets = computed(() => new Map(selectedProfileIds.value.map(id => [id,
+  new Map(accountsForProfile(id).filter(a => selectedAccountIds.value.includes(a.id) && !needsReconnect(a)).map(a => [a.id, a])),
+])))
+const inputError = computed(() => {
+  if (!targets.value.size || targets.value.size !== selectedProfileIds.value.length
+    || [...targets.value].some(([id, accounts]) => !findProfile(id) || !accounts.size || accountLoads[id] !== 'loaded')) {
+    return '請為每個品牌勾選至少一個可用帳號，或取消選擇該品牌'
+  }
+  const ids = [...targets.value.values()].flatMap(accounts => [...accounts.keys()])
+  if (new Set(ids).size !== ids.length || ids.length !== selectedAccountIds.value.length) return '請重新核對品牌與帳號'
+  if (uploadingFiles.length) return '請等待素材上傳完成'
+  if (!mediaFiles.value.length || mediaFiles.value.some(file => !file.path?.trim())) return '請先選擇有效素材'
+  return timing.value.error || ''
+})
+const canGeneratePreviews = computed(() => !inputError.value)
 
 // Check if any selected TikTok account has reached its post limit
 const hasPostLimitReached = computed(() => {
@@ -1358,7 +1464,8 @@ const tiktokSettingsAllValid = computed(() => {
     for (const account of accounts) {
       if (account.platform === 'tiktok' && selectedAccountIds.value.includes(account.id)) {
         const valid = tiktokSettingsValidity[account.id]
-        if (valid === false) return false
+        const settings = tiktokPostSettings[account.id]
+        if (valid !== true || !settings?.consentChecked || !settings.title?.trim() || !settings.privacyLevel) return false
       }
     }
   }
@@ -1366,39 +1473,55 @@ const tiktokSettingsAllValid = computed(() => {
 })
 
 const canSubmit = computed(
-  () => canGeneratePreviews.value && mediaFiles.value.length > 0 && previews.value.length > 0 && tiktokSettingsAllValid.value
+  () => !submitting.value && !generating.value && !regeneratingKey.value && canGeneratePreviews.value
+    && matchesPreview(previews.value, targets.value) && tiktokSettingsAllValid.value
+    && !hasPostLimitReached.value && !hasDisclosureIncomplete.value && !videoDurationWarnings.value.length
 )
 
 // Dynamic tooltip message explaining why the publish button is disabled
 const disabledReason = computed(() => {
   if (hasPostLimitReached.value) return '此 TikTok 帳號已達發佈上限，請稍後再試'
   if (hasDisclosureIncomplete.value) return '您需要說明您的內容是推廣自己、第三方，或兩者皆是。'
-  if (!canGeneratePreviews.value) return '請先選擇至少一個 profile 與帳號'
-  if (mediaFiles.value.length === 0) return '請先上傳至少一個媒體檔案'
+  if (inputError.value) return inputError.value
   if (previews.value.length === 0) return '請先生成各帳號草稿'
+  if (!tiktokSettingsAllValid.value) return '請完成各 TikTok 帳號的標題、隱私、揭露及同意設定'
   return '請檢查所有必填欄位'
 })
 
-// Re-fetch creator info when account selection changes
-watch(selectedAccountIds, async (newIds, oldIds) => {
-  // Invalidate reviewed state when account selection changes
+function clearReview() {
+  revision++
+  approval.value = null
+  reviewedTiktok.clear()
+  tiktokReviewVisible.value = false
+  tiktokReviewAccountId.value = null
   invalidateTiktokReviewState()
-  // Initialize settings for newly selected TikTok accounts
-  for (const profileId of selectedProfileIds.value) {
-    const accounts = profileAccountCache[profileId] || []
-    for (const account of accounts) {
-      if (account.platform === 'tiktok' && newIds.includes(account.id)) {
-        ensureTiktokSettings(account.id)
-      }
-    }
-  }
-  await fetchTiktokCreatorInfo()
-}, { deep: true })
+}
 
-// Invalidate reviewed state when media files change
-watch(mediaFiles, () => {
-  invalidateTiktokReviewState()
-}, { deep: true })
+watch(schedule, () => { clock.value = Date.now() }, { flush: 'sync' })
+
+function invalidatePreview() {
+  previewVersion++
+  generating.value = false
+  regeneratingKey.value = null
+  previewError.value = ''
+  previews.value = []
+  // The previews watcher clears all reviews synchronously.
+}
+
+// Synchronous invalidation catches edits even if reverted in the same tick.
+watch([selectedProfileIds, selectedAccountIds, mediaFiles, brief, options, schedule, () => uploadingFiles.length],
+  invalidatePreview, { deep: true, flush: 'sync' })
+watch(previews, clearReview, { deep: true, flush: 'sync' })
+watch(tiktokPostSettings, () => {
+  revision++
+  approval.value = null
+}, { deep: true, flush: 'sync' })
+watch(selectedAccountIds, () => {
+  selectionVersion++
+  for (const id of creatorRequests.keys()) if (!selectedAccountIds.value.includes(id)) creatorRequests.delete(id)
+  for (const id of Object.keys(tiktokCreatorInfo)) if (!selectedAccountIds.value.includes(Number(id))) delete tiktokCreatorInfo[id]
+  fetchTiktokCreatorInfo()
+}, { deep: true, flush: 'sync' })
 
 function buildOptionsPayload() {
   const screenshots = options.screenshots
@@ -1421,28 +1544,34 @@ function buildOptionsPayload() {
   }
 }
 
-async function generatePreviews() {
-  generating.value = true
-  previews.value = []
-  // Ensure TikTok settings are initialized for all selected TikTok accounts
-  for (const profileId of selectedProfileIds.value) {
-    const accounts = profileAccountCache[profileId] || []
-    for (const account of accounts) {
-      if (account.platform === 'tiktok' && selectedAccountIds.value.includes(account.id)) {
-        ensureTiktokSettings(account.id)
-      }
-    }
+function previewInputs() {
+  return {
+    profileIds: [...selectedProfileIds.value],
+    selectedAccountIds: [...selectedAccountIds.value],
+    mediaFilePaths: mediaFiles.value.map(file => file.path),
+    brief: brief.value,
+    options: buildOptionsPayload(),
   }
-  // Fetch creator info if not already loaded
-  await fetchTiktokCreatorInfo()
+}
+
+async function generatePreviews() {
+  clock.value = Date.now()
+  if (!canGeneratePreviews.value || submitting.value || trackingDisposed) return
+  invalidatePreview()
+  const version = previewVersion
+  generating.value = true
   try {
-    const response = await publishCenterApi.preview({
-      profileIds: selectedProfileIds.value,
-      selectedAccountIds: selectedAccountIds.value,
-      brief: brief.value,
-      options: buildOptionsPayload(),
-    })
-    previews.value = response?.data?.profiles || []
+    const response = await publishCenterApi.preview(previewInputs())
+    if (version !== previewVersion) return
+    const profiles = response?.data?.profiles
+    if (!matchesPreview(profiles, targets.value)) {
+      const dropped = Array.isArray(profiles) && profiles.flatMap(p => p?.droppedAccounts || []).filter(Boolean)
+      previewError.value = dropped?.length
+        ? `素材分級不適用於 ${dropped.map(a => `${a.platform} #${a.accountId}`).join('、')}，請調整目標或素材後重新生成。`
+        : '草稿與選取的品牌或帳號不一致，請重選並重新生成。'
+      return
+    }
+    previews.value = profiles
     // Initialize Reddit subreddits from account config defaults
     for (const profile of previews.value) {
       for (const account of profile.accounts) {
@@ -1456,8 +1585,10 @@ async function generatePreviews() {
       }
     }
     expandedProfiles.value = previews.value.map((p) => p.profileId)
+  } catch {
+    if (version === previewVersion) previewError.value = '草稿載入失敗，請重新生成。'
   } finally {
-    generating.value = false
+    if (version === previewVersion) generating.value = false
   }
 }
 
@@ -1466,6 +1597,10 @@ function draftKey(profileId, accountId) {
 }
 
 async function regenerateAccount(profile, account) {
+  if (regeneratingKey.value || submitting.value || !previews.value.includes(profile) || !profile.accounts.includes(account)) return
+  clearReview()
+  const version = previewVersion
+  const originalRevision = revision
   const key = draftKey(profile.profileId, account.accountId)
   regeneratingKey.value = key
   try {
@@ -1475,8 +1610,9 @@ async function regenerateAccount(profile, account) {
       brief: brief.value,
       options: buildOptionsPayload(),
     })
+    if (version !== previewVersion || originalRevision !== revision) return
     const draft = response?.data?.draft
-    if (draft) {
+    if (draft && typeof draft === 'object' && !Array.isArray(draft)) {
       // Preserve user-edited fields when merging AI draft
       const preserved = {}
       if (account.draft?.title) preserved.title = account.draft.title
@@ -1485,14 +1621,11 @@ async function regenerateAccount(profile, account) {
       if (account.draft?.chatIds) preserved.chatIds = account.draft.chatIds
       account.draft = { ...draft, ...preserved }
     }
+  } catch {
+    if (version === previewVersion) previewError.value = '重新生成失敗，已保留原有草稿。'
   } finally {
-    regeneratingKey.value = null
+    if (version === previewVersion) regeneratingKey.value = null
   }
-}
-
-function buildSchedulePayload() {
-  if (schedule.mode === 'now') return { publishNow: true }
-  return { publishNow: false, startAt: schedule.startAt }
 }
 
 function buildAccountDraftsPayload() {
@@ -1532,50 +1665,63 @@ function buildTiktokPostSettingsPayload() {
   return out
 }
 
-async function submit() {
-  if (submitting.value) return
-  // TikTok's app review requires a dedicated review page with creator info,
-  // metadata selection, commercial content disclosure, and explicit consent.
-  // Open the review modal for the first TikTok account instead of a simple confirm dialog.
-  if (hasTiktokSelected.value && options.tiktokDirectPost) {
-    // Check if all TikTok accounts have been reviewed
-    const tiktokAccounts = []
-    for (const profileId of selectedProfileIds.value) {
-      const accounts = profileAccountCache[profileId] || []
-      for (const account of accounts) {
-        if (account.platform === 'tiktok' && selectedAccountIds.value.includes(account.id)) {
-          tiktokAccounts.push(account)
-        }
-      }
-    }
-    // Open review for first unreviewed account
-    for (const account of tiktokAccounts) {
-      const settings = tiktokPostSettings[account.id]
-      if (!settings?.consentChecked) {
-        openTiktokReview(account.id)
-        return // submit will be called from the modal's publish event
-      }
-    }
-  }
-  await submitAfterTiktokReview()
+function tiktokSummary(settings) {
+  const disclosure = settings.contentDisclosure
+  const promotion = [disclosure?.yourBrand && '自有品牌', disclosure?.brandedContent && '付費合作'].filter(Boolean)
+  const interactions = [!settings.disableComment && '留言', !settings.disableDuet && '合拍', !settings.disableStitch && '拼貼'].filter(Boolean)
+  return `${settings.title} · ${settings.privacyLevel} · 允許互動：${interactions.join('、') || '無'} · 推廣：${promotion.join('、') || '無'}`
 }
 
-// This function bypasses the modal opening and actually submits to the backend
+async function submit() {
+  clock.value = Date.now()
+  if (!canSubmit.value || approval.value || tiktokReviewVisible.value || trackingDisposed) return
+  reviewedTiktok.clear()
+  const next = getNextUnreviewedTiktokAccount()
+  if (options.tiktokDirectPost && next !== null) return openTiktokReview(next)
+  showRecap()
+}
+
+function currentPayload() {
+  return {
+    ...previewInputs(),
+    schedule: publishSchedule(schedule).payload,
+    accountDrafts: buildAccountDraftsPayload(),
+    tiktokPostSettings: buildTiktokPostSettingsPayload(),
+  }
+}
+
+function showRecap() {
+  clock.value = Date.now()
+  if (!canSubmit.value || trackingDisposed) return
+  const payload = currentPayload()
+  const opts = payload.options
+  const processing = [opts.watermark && '浮水印（TikTok 除外）', opts.intro && '片頭', opts.outro && '片尾',
+    opts.linkInFirstComment && '連結放第一則留言',
+    opts.screenshots.enabled && `截圖 ${opts.screenshots.count} 張（${opts.screenshots.timestamps?.join('、') || '隨機'}）`,
+    hasTiktokSelected.value && (opts.tiktokDirectPost ? 'TikTok 直接發佈' : 'TikTok 草稿'),
+  ].filter(Boolean).join('、') || '無'
+  approval.value = JSON.parse(JSON.stringify({ revision, payload, processing, time: timing.value.label,
+    media: mediaFiles.value.map(file => {
+      const key = file.path.split(/[?#]/)[0].split(/[\\/]/).pop()
+      return file.name && file.name !== key ? `${file.name}（${key}）` : key
+    }), profiles: previews.value }))
+}
+
 async function submitAfterTiktokReview() {
-  if (submitting.value) return
+  clock.value = Date.now()
+  const snapshot = approval.value
+  if (!snapshot || trackingDisposed || !canSubmit.value || snapshot.revision !== revision
+    || (options.tiktokDirectPost && getNextUnreviewedTiktokAccount() !== null)
+    || JSON.stringify(snapshot.payload) !== JSON.stringify(currentPayload())) return
+  approval.value = null
   stopTracking()
   submitting.value = true
   submitResult.value = null
   try {
-    const data = await submitPublication({
-      profileIds: selectedProfileIds.value,
-      selectedAccountIds: selectedAccountIds.value,
-      mediaFilePaths: mediaFiles.value.map((file) => file.path),
-      brief: brief.value,
-      options: buildOptionsPayload(),
-      schedule: buildSchedulePayload(),
-      accountDrafts: buildAccountDraftsPayload(),
-      tiktokPostSettings: buildTiktokPostSettingsPayload(),
+    const data = await submitPublication(snapshot.payload, () => {
+      if (trackingDisposed || snapshot.revision !== revision || publishSchedule(schedule).error) {
+        throw new Error('內容或時間已變更，請重新核對。')
+      }
     })
     submitResult.value = data
     trackSubmission()
@@ -1627,6 +1773,7 @@ async function saveTemplate() {
 }
 
 async function onTemplateSelected(templateId) {
+  selectionVersion++
   if (!templateId) {
     loadedTemplateName.value = ''
     return
@@ -1636,11 +1783,10 @@ async function onTemplateSelected(templateId) {
   const include = new Set(template.includedSettings || [])
   const config = template.config || {}
   if (include.has('profileIds') && Array.isArray(config.profileIds)) {
-    selectedProfileIds.value = [...config.profileIds]
-    await onProfileSelectionChanged()
+    selectedProfileIds.value = [...new Set(config.profileIds.filter(id => findProfile(id)))]
   }
   if (include.has('accountIds') && Array.isArray(config.accountIds)) {
-    selectedAccountIds.value = [...config.accountIds]
+    selectedAccountIds.value = []
   }
   if (include.has('watermark')) options.watermark = !!config.watermark
   if (include.has('intro')) options.intro = !!config.intro
@@ -1653,11 +1799,22 @@ async function onTemplateSelected(templateId) {
     Object.assign(schedule, config.schedule)
   }
   loadedTemplateName.value = template.name
+  if (include.has('accountIds') && Array.isArray(config.accountIds)) {
+    const version = selectionVersion
+    await Promise.all(accountRequests.values())
+    if (version === selectionVersion && !trackingDisposed) selectedAccountIds.value = eligibleIds(config.accountIds)
+  }
 }
 
 function resetForm() {
   if (submitting.value) return
   stopTracking()
+  mediaVersion++
+  libraryVersion++
+  uploadingFiles.length = 0
+  materialLibraryVisible.value = false
+  selectedMaterials.value = []
+  materialsList.value = []
   mediaFiles.value = []
   selectedProfileIds.value = []
   selectedAccountIds.value = []
@@ -1692,6 +1849,12 @@ function resetForm() {
   display: flex;
   flex-direction: column;
   gap: 14px;
+}
+.pc-recap {
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  max-height: 55vh;
+  overflow-y: auto;
 }
 .pc-card {
   border-radius: 8px;

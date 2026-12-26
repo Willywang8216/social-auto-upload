@@ -65,6 +65,7 @@ ops_image() {
     printf '%s\n' "$recorded"
     return 0
   fi
+  "${SAU_RELEASE_PYTHON:-python3}" "$CODE_ROOT/scripts/ops_watchdog.py" "$ROOT" preflight 2>>"$LOG" || return 1
   ops_note "rebuilding overlay for runtime $runtime (recorded '${recorded:-none}')"
   # Build FROM the running image itself: a tag such as :latest may be a
   # different build of the same revision, which would make the label lie.

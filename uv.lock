@@ -1,5 +1,5 @@
 version = 1
-revision = 3
+revision = 5
 requires-python = ">=3.12, <3.14"
 
 [[package]]
@@ -1582,6 +1582,7 @@ dependencies = [
     { name = "requests" },
     { name = "segno" },
     { name = "telethon" },
+    { name = "tzdata", marker = "sys_platform == 'win32'" },
 ]
 
 [package.optional-dependencies]
@@ -1623,6 +1624,7 @@ requires-dist = [
     { name = "segno", specifier = "==1.6.6" },
     { name = "sqlalchemy", marker = "extra == 'web'", specifier = ">=2.0" },
     { name = "telethon", specifier = ">=1.36,<2" },
+    { name = "tzdata", marker = "sys_platform == 'win32'", specifier = "==2026.3" },
 ]
 provides-extras = ["web", "postgres"]
 

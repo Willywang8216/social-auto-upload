@@ -226,7 +226,7 @@
         :loading="publishing"
         @click="$emit('publish')"
       >
-        發佈
+        確認 TikTok 設定，繼續核對
       </el-button>
     </template>
   </el-dialog>

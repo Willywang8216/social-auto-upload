@@ -371,6 +371,7 @@ def _account_facts(conn, ref, spec, workspace, backup_verification=None):
         raise AdmissionError("Fresh route proof lacks required intent capabilities", "capability_missing")
     return account, settings, {"account_ref": ref, "account_id": identifier,
         "account_digest": _digest(account), "profile_digest": _digest(profile), "fingerprint": context["fingerprint"],
+        "checked_at": readiness.get("checkedAt"), "expires_at": readiness.get("expiresAt"),
         "provider": context["provider"], "ready": readiness["ready"], "reason": readiness["reasonCode"]} | (
         {"backup_dependency_digest": _digest(dict(dependency)) if dependency else None} if backup_verification is not None else {})
 
@@ -432,7 +433,7 @@ def _registry_facts(conn, payload, workspace):
                 continue
             if record.get("workspace_id") != workspace:
                 raise AdmissionError("Registered file belongs to another workspace", "ownership_changed")
-            from conf import BASE_DIR
+            from utils.conf_defaults import BASE_DIR
             registered_path = Path(record["file_path"])
             if not registered_path.is_absolute():
                 registered_path = Path(BASE_DIR) / "videoFile" / registered_path
@@ -546,15 +547,33 @@ def prepare_job_spec(spec, *, workspace_id=None, db_path=None, backup_verificati
             if _stat(path_value) != stamp:
                 raise AdmissionError("Media changed during probe", "artifact_changed")
     facts["ready"] = bool(facts["accounts"]) and all(a["ready"] for a in facts["accounts"]) and media_ready
-    phase = "ready" if facts["ready"] else "waiting_configuration" if not facts["accounts"] or any(not a["ready"] for a in facts["accounts"]) else "preparing"
-    payload["_publishAdmissionVersion"] = ADMISSION_VERSION
-    payload["publishReadiness"] = {"ready": facts["ready"], "phase": phase,
-        "reasonCode": "ready" if facts["ready"] else "media_preparation_required" if phase == "preparing" else "destination_verification_required"}
+    project_readiness(payload, facts, files)
     digest = _digest(_spec_intent(normalized))
     facts_json, file_tuple = _json(facts), tuple(files)
     snapshot = AdmissionSnapshot(digest, workspace_id, facts_json, file_tuple,
                                  _seal(digest, workspace_id, facts_json, file_tuple))
     return normalized, snapshot
+
+
+def project_readiness(payload, facts, files):
+    """Record the same proof for direct admission and every prepared part."""
+    phase = "ready" if facts["ready"] else "waiting_configuration" if not facts["accounts"] or any(not a["ready"] for a in facts["accounts"]) else "preparing"
+    payload["_publishAdmissionVersion"] = ADMISSION_VERSION
+    payload["publishReadiness"] = {"ready": facts["ready"], "phase": phase,
+        "reasonCode": "ready" if facts["ready"] else "media_preparation_required" if phase == "preparing" else "destination_verification_required"}
+    if facts['ready']:
+        # A media scan must not renew the proof of the destination. Use the
+        # oldest account proof; a mixed batch never inherits a newer check.
+        accounts = facts['accounts']
+        providers = {a.get('provider') for a in accounts}
+        if len(providers) == 1 and all(a.get('checked_at') and a.get('expires_at') for a in accounts):
+            payload['publishReadiness'].update(
+                provider=next(iter(providers)), verifiedAt=min(a['checked_at'] for a in accounts),
+                expiresAt=min(a['expires_at'] for a in accounts),
+                artifactFingerprint=_digest([(sha, size) for _, _, sha, size in files]),
+                destinationFingerprint=_digest([a['fingerprint'] for a in accounts]),
+            )
+    facts['projection'] = payload['publishReadiness']
 
 
 def validate_admission_snapshot(conn, spec, snapshot):
@@ -565,7 +584,8 @@ def validate_admission_snapshot(conn, spec, snapshot):
     facts = json.loads(snapshot.facts_json)
     if _digest(_spec_intent(spec, placeholder=facts["placeholder"])) != snapshot.intent_digest:
         raise AdmissionError("Approved intent changed after admission", "intent_changed")
-    if spec.payload.get("_publishAdmissionVersion") != ADMISSION_VERSION or spec.payload.get("publishReadiness", {}).get("ready") is not facts["ready"]:
+    if (spec.payload.get('_publishAdmissionVersion') != ADMISSION_VERSION or
+            spec.payload.get('publishReadiness') != facts.get('projection')):
         raise AdmissionError("Runtime readiness does not match authoritative admission", "snapshot_invalid")
     _post_binding(conn, spec)
     for table, identifier, digest in facts["registry"]:

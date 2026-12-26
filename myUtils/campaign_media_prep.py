@@ -26,7 +26,7 @@ from myUtils import campaigns as campaign_store
 from myUtils import content_language, content_rating, llm_client
 from myUtils import media_pipeline
 from myUtils import media_prep
-from myUtils import media_remote_storage
+from myUtils import media_integrity, media_remote_storage, media_restore, stage_timing
 from myUtils import ops_alerts
 from myUtils import platform_limits
 from myUtils import media_compliance, image_compliance, publish_media_guard, video_artifacts
@@ -147,60 +147,42 @@ def _resolve_backend_id_for_artifact(
 
 
 def _download_file_from_storage(file_path: str, *, db_path: Path) -> Path | None:
-    """Download a file from storage if it has a storage_key or CDN URL. Returns local path or None."""
+    """Use the same exact, bounded and verified restore as the publish worker."""
+    local_path = _resolve_video_file_path_safely(file_path)
+    if local_path is None:
+        # An absolute uploads path is allowed, not a basename fallback for
+        # an unrelated path outside the configured media roots.
+        uploads = (Path(BASE_DIR) / "uploads").resolve()
+        candidate = Path(file_path)
+        if not candidate.is_absolute() or not candidate.resolve().is_relative_to(uploads):
+            return None
+        local_path = candidate.resolve()
     with _db_connection(db_path) as conn:
         conn.row_factory = sqlite3.Row
-        row = conn.execute(
-            "SELECT storage_key, storage_backend_id, storage_cdn_url FROM file_records WHERE file_path = ?",
-            (file_path,),
-        ).fetchone()
-    if not row:
+        rows = conn.execute(
+            "SELECT id, sha256, size_bytes, storage_key, storage_backend_id, storage_cdn_url "
+            "FROM file_records WHERE file_path = ? LIMIT 2", (file_path,),
+        ).fetchall()
+    if len(rows) != 1:
         return None
-
-    local_path = _resolve_video_file_path_safely(file_path)
-    if not local_path:
-        # Try resolving under uploads/ directory for DO Spaces keys
-        uploads_base = (Path(BASE_DIR) / "uploads").resolve()
-        try:
-            resolved = (uploads_base / Path(file_path).name).resolve()
-            if resolved.is_relative_to(uploads_base):
-                local_path = resolved
-        except (ValueError, OSError):
-            pass
-    if not local_path:
-        logging.getLogger(__name__).warning("Refusing to download to unsafe path: %s", file_path)
-        return None
-    if local_path.exists():
-        return local_path
-
-    local_path.parent.mkdir(parents=True, exist_ok=True)
-
-    # Try 1: download through the backend that actually holds the object.
-    # Backends register differently — an S3/Spaces row carries access keys and
-    # a bucket, an rclone row carries the remote name in ``bucket`` and its
-    # root in ``endpoint`` — so the dispatch lives in media_remote_storage.
-    # Calling the Spaces client directly here used to fail for every
-    # rclone-backed file, i.e. exactly the media the offload cron parks in
-    # Google Drive, and the caller only saw the media path missing later.
+    row = rows[0]
+    artifact = {"file_record_id": row["id"], "sha256": row["sha256"], "size_bytes": row["size_bytes"]}
+    sources = []
     if row["storage_key"] and row["storage_backend_id"]:
-        try:
-            backend_row = _load_storage_backend_by_id(row["storage_backend_id"], db_path=db_path)
-            if backend_row:
-                media_remote_storage.download_from_backend(
-                    backend_row, row["storage_key"], local_path
-                )
-                if local_path.exists() and local_path.stat().st_size > 0:
-                    return local_path
-        except Exception:
-            logging.getLogger(__name__).exception("Failed to download %s from storage backend", file_path)
-
-    # Try 2: Download via public CDN URL
+        backend = _load_storage_backend_by_id(row["storage_backend_id"], db_path=db_path)
+        if backend:
+            sources.append({"backend": backend, "storage_key": row["storage_key"]})
     if row["storage_cdn_url"]:
-        try:
-            return media_remote_storage.download_public_url(row["storage_cdn_url"], local_path)
-        except Exception:
-            logging.getLogger(__name__).exception("Failed to download %s from CDN", file_path)
-
+        sources.append({"public_url": row["storage_cdn_url"]})
+    try:
+        if local_path.exists():
+            media_integrity.verify_artifact(local_path, artifact, required=True)
+            return local_path
+        if sources:
+            return media_restore.restore_artifact(local_path, artifact, sources, db_path=db_path,
+                                                   required_checksum=True)["path"]
+    except (media_restore.PrerequisiteUnavailable, media_integrity.MediaIntegrityError):
+        logging.getLogger(__name__).warning("Verified campaign media restore unavailable")
     return None
 
 
@@ -293,7 +275,8 @@ def _shrink_for_publish(
         if not media_prep._ensure_available():
             return source_path
         out_dir = media_pipeline.build_campaign_workspace(campaign_id) if campaign_id else source_path.parent
-        out = media_prep.shrink(source_path, out_dir, platforms=selected_platforms)
+        with stage_timing.measure("encode"):
+            out = media_prep.shrink(source_path, out_dir, platforms=selected_platforms)
         if out and Path(out).exists() and Path(out).stat().st_size > 0:
             logging.getLogger(__name__).info(
                 "Pre-publish media prep: %s -> %s (%.1fMB)",
@@ -603,8 +586,9 @@ def prepare_campaign_media_artifacts(
             downloaded = _download_file_from_storage(
                 media_file["file_path"], db_path=db_path
             )
-            if downloaded:
-                raw_path = downloaded
+            if not downloaded:
+                raise media_compliance.MediaPreparationError("Selected source is missing or empty after restore")
+            raw_path = downloaded
         source_path = raw_path.resolve()
         if not source_path.is_file() or source_path.stat().st_size <= 0:
             raise media_compliance.MediaPreparationError("Selected source is missing or empty after restore")
@@ -906,6 +890,7 @@ def _bounded_media_runner(command, **kwargs):
                            "-c:a", "aac", "-b:a", "128k", "-ac", "2", "-ar", "48000", "-movflags", "+faststart"]
         argv[-1:-1] = ["-threads", "2"]
         kwargs.setdefault("timeout", 21_600)
-    else:
-        kwargs.setdefault("timeout", 90)
+        with stage_timing.measure("encode"):
+            return media_prep._run(argv, check=True, **kwargs)
+    kwargs.setdefault("timeout", 90)
     return media_prep._run(argv, check=True, **kwargs)

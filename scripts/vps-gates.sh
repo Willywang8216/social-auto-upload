@@ -25,6 +25,7 @@ mkdir -p "$OUTPUT"
 # Reserve the same host headroom; tmpfs avoids new permanent test copies.
 [[ "$(awk '/MemAvailable:/{print $2}' /proc/meminfo)" -ge 10485760 ]]
 [[ "$(df -B1 --output=avail "$ROOT" | tail -1 | tr -d ' ')" -ge 2147483648 ]]
+"${SAU_RELEASE_PYTHON:-python3}" "$CODE_ROOT/scripts/ops_watchdog.py" "$ROOT" preflight
 NAME="sau-gates-${REVISION:0:12}-${COMPONENT//./-}"
 if docker container inspect "$NAME" >/dev/null 2>&1; then
   echo "Existing container $NAME: inspect its original result, do not resubmit." >&2

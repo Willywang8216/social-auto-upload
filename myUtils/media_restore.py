@@ -14,15 +14,17 @@ import os
 import re
 import shutil
 import sqlite3
+import stat
 import subprocess
 import tempfile
 import time
+import uuid
 from contextlib import closing, contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlsplit
 
-from myUtils import media_integrity, media_remote_storage, outbound_http
+from myUtils import media_integrity, media_remote_storage, outbound_http, stage_timing
 
 DEFAULT_RESERVE_BYTES = 512 * 1024 * 1024
 MAX_RESTORE_BYTES = 512 * 1024 * 1024
@@ -306,7 +308,7 @@ def source_availability(source: dict, *, db_path: Path,
         if not _record_state(db_path, scope, fingerprint, None):
             raise PrerequisiteUnavailable("configuration")
         _record_state(db_path, object_scope, object_fingerprint, None)
-        return {"available": True, "integrity_verified": False, **facts}
+        return {**facts, "available": True, "integrity_verified": False}
     except Exception as exc:
         category = classify_failure(exc)
         target, token = (object_scope, object_fingerprint) if _failure_is_object_scoped(source, exc, category) else (scope, fingerprint)
@@ -393,6 +395,35 @@ def _persist_verified(db_path: Path, destination: Path, artifact: dict, digest: 
             raise PrerequisiteUnavailable("identity")
 
 
+def _destination_stamp(path: Path) -> tuple | None:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(info.st_mode):
+        raise PrerequisiteUnavailable("identity")
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns
+
+
+def _install(temporary: Path, destination: Path, original: tuple | None) -> None:
+    """Create exclusively, or preserve a pre-existing generation before repair."""
+    if original is None:
+        try:
+            os.link(temporary, destination)  # atomic no-replace; staging is a sibling
+        except FileExistsError:
+            raise PrerequisiteUnavailable("identity") from None
+        return
+    if _destination_stamp(destination) != original:
+        raise PrerequisiteUnavailable("identity")
+    # Existing registered files can be repaired after full verification. Keep
+    # the old inode recoverable; fail closed if hard links are unavailable.
+    previous = destination.with_name(f".{destination.name}.{uuid.uuid4().hex}.prior")
+    os.link(destination, previous)
+    if _destination_stamp(previous) != original or _destination_stamp(destination) != original:
+        raise PrerequisiteUnavailable("identity")
+    temporary.replace(destination)
+
+
 def restore_artifact(destination: Path, artifact: dict, sources: list[dict], *, db_path: Path,
                      reserve_bytes: int = DEFAULT_RESERVE_BYTES,
                      required_checksum: bool = False,
@@ -413,6 +444,7 @@ def restore_artifact(destination: Path, artifact: dict, sources: list[dict], *, 
     if type(probe_deadline_seconds) not in {int, float} or not 0 < probe_deadline_seconds <= 45:
         raise PrerequisiteUnavailable("identity")
     destination = Path(destination)
+    original = _destination_stamp(destination)
     deadline = time.monotonic() + total_deadline
     expected = media_integrity.expected_sha256(artifact, required=False)
     if not sources or len(sources) > MAX_SOURCES or total_deadline <= 0:
@@ -443,7 +475,7 @@ def restore_artifact(destination: Path, artifact: dict, sources: list[dict], *, 
             if backend and (backend.get("provider") not in {"rclone", "share", "do_spaces", "s3", "r2"} or
                             (backend.get("provider") == "rclone" and not backend.get("bucket"))):
                 raise PrerequisiteUnavailable("identity")
-            proof = source.get("remote_checksum")
+            proofs = [] if source.get("remote_checksum") is None else [source["remote_checksum"]]
             sizes = [value for value in (source.get("expected_size_bytes"), artifact.get("size_bytes"),
                                         (artifact.get("metadata") or {}).get("size_bytes")) if value is not None]
             if any(type(value) is not int or value <= 0 for value in sizes) or len(set(sizes)) > 1:
@@ -456,12 +488,18 @@ def restore_artifact(destination: Path, artifact: dict, sources: list[dict], *, 
                 facts = probe_source(source, total_deadline=min(probe_deadline_seconds, deadline - time.monotonic()))
                 if facts.get("size_bytes") is not None:
                     sizes.append(facts["size_bytes"])
-                proof = proof or facts.get("remote_checksum")
+                # A fresh provider statement cannot supersede a conflicting
+                # registered checksum. Both must verify against the same bytes.
+                fresh = facts.get("remote_checksum")
+                if fresh is not None and fresh not in proofs:
+                    proofs.append(fresh)
                 _record_state(db_path, scope, fingerprint, None)
                 _record_state(db_path, object_scope, object_fingerprint, None)
             if any(isinstance(value, bool) or not isinstance(value, int) or value <= 0 for value in sizes) or len(set(sizes)) > 1:
                 raise media_integrity.MediaIntegrityError("registered byte counts conflict")
-            if not expected and not proof:
+            if any(not isinstance(proof, dict) or not proof.get("algorithm") for proof in proofs):
+                raise media_integrity.MediaIntegrityError("invalid provider proof")
+            if not expected and not proofs:
                 # Missing proof can be retried, but NEVER mask a known byte
                 # conflict or authorize unverified content to be downloaded.
                 _record_state(db_path, object_scope, object_fingerprint, "verification")
@@ -474,21 +512,25 @@ def restore_artifact(destination: Path, artifact: dict, sources: list[dict], *, 
             temporary = Path(name)
             received = {}
             remaining = min(BACKEND_DEADLINE_SECONDS, deadline - time.monotonic())
-            if source.get("backend"):
-                media_remote_storage.download_from_backend(source["backend"], source["storage_key"], temporary,
-                                                           total_deadline=remaining, max_bytes=size_bound, facts=received)
-            else:
-                outbound_http.download_public_file(source["public_url"], temporary, total_deadline=remaining,
-                                                   max_bytes=size_bound, facts=received)
-            before = temporary.stat()
+            with stage_timing.measure("download"):
+                if source.get("backend"):
+                    media_remote_storage.download_from_backend(source["backend"], source["storage_key"], temporary,
+                                                               total_deadline=remaining, max_bytes=size_bound, facts=received)
+                else:
+                    outbound_http.download_public_file(source["public_url"], temporary, total_deadline=remaining,
+                                                       max_bytes=size_bound, facts=received)
+            before = temporary.lstat()
+            if not stat.S_ISREG(before.st_mode):
+                raise media_integrity.MediaIntegrityError("invalid staging file")
             stamp = (before.st_dev, before.st_ino, before.st_size, before.st_mtime_ns, before.st_ctime_ns)
             size = before.st_size
-            verified = media_integrity.verify_artifact(temporary, artifact, required=required_checksum and not proof)
-            if proof:
+            verified = media_integrity.verify_artifact(temporary, artifact, required=required_checksum and not proofs)
+            for proof in proofs:
                 provider_facts = media_integrity.verify_provider_checksum(temporary, proof)
                 if provider_facts != verified:
                     raise media_integrity.MediaIntegrityError("restored bytes changed between integrity checks")
             digest = verified["sha256"]
+            _assert_recorded_facts(received, digest, size)
             if verified["size_bytes"] != size or (sizes and size != sizes[0]):
                 raise media_integrity.MediaIntegrityError("restored byte count mismatch")
             _accepted_media(temporary, received.get("content_type", ""))
@@ -499,15 +541,17 @@ def restore_artifact(destination: Path, artifact: dict, sources: list[dict], *, 
                 raise PrerequisiteUnavailable("configuration")
             if not _record_state(db_path, object_scope, object_fingerprint, None):
                 raise PrerequisiteUnavailable("configuration")
+            if _destination_stamp(destination) != original:
+                raise PrerequisiteUnavailable("identity")
             _persist_verified(db_path, destination, artifact, digest, size, source)
-            after = temporary.stat()
+            after = temporary.lstat()
             if stamp != (after.st_dev, after.st_ino, after.st_size, after.st_mtime_ns, after.st_ctime_ns):
                 raise media_integrity.MediaIntegrityError("restored bytes changed before installation")
             with temporary.open("r+b") as stream:  # Windows fsync requires a writable handle.
                 os.fsync(stream.fileno())
             if time.monotonic() > deadline:
                 raise TimeoutError("restoration budget exhausted")
-            temporary.replace(destination)
+            _install(temporary, destination, original)
             artifact.update(sha256=digest, size_bytes=size)
             return {"path": destination, "sha256": digest, "size_bytes": size, "source": source}
         except Exception as exc:

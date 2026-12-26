@@ -19,7 +19,8 @@ This module makes it a background job:
      and write the same-name ``.txt`` (summary + the exact per-platform copy),
   4. drop the item from the queue and mark it processed.
 
-Nothing is ever deleted: a failure leaves the file where it is and reports.
+Before moving, pin both paths, byte count and SHA256 in a durable journal.
+Interrupted moves reconcile in place; never delete, roll back or overwrite media.
 
 Run it from cron every 15 minutes::
 
@@ -29,12 +30,15 @@ Run it from cron every 15 minutes::
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
 import sqlite3
 import subprocess
 import sys
+import tempfile
+import uuid
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Iterable
@@ -84,24 +88,46 @@ def _load_dotenv() -> None:
 
 def _rclone(args: Iterable[str], *, timeout: int = 900) -> subprocess.CompletedProcess:
     config = os.environ.get("SAU_INBOX_RCLONE_CONFIG", "/home/will/.config/rclone/rclone.conf")
+    args = list(args)
+    # Reconcile ambiguous writes before any retry, including a lost response.
+    writing = args[0] in {"moveto", "copyto"}
     command = ["rclone", "--config", config, "--tpslimit", "2", "--tpslimit-burst", "2",
-               "--retries", "6", "--low-level-retries", "20", *args]
+               "--retries", "1" if writing else "6", "--low-level-retries", "1" if writing else "20", *args]
     return subprocess.run(command, capture_output=True, text=True, timeout=timeout)
 
 
 def load_ledger() -> dict:
+    """An unreadable journal is NOT an empty journal: never overwrite it."""
     try:
         data = json.loads(LEDGER.read_text(encoding="utf-8"))
-        return data if isinstance(data, dict) else {}
-    except (OSError, json.JSONDecodeError):
+    except FileNotFoundError:
         return {}
+    if not isinstance(data, dict) or not all(isinstance(v, dict) for v in data.values()):
+        raise ValueError("invalid archive ledger")
+    return data
+
+
+def _atomic_json(path: Path, data: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd, name = tempfile.mkstemp(prefix=f".{path.name}.", dir=path.parent)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as stream:
+            json.dump(data, stream, ensure_ascii=False, indent=2)
+            stream.flush()
+            os.fsync(stream.fileno())
+        os.replace(name, path)
+        if os.name == "posix":
+            directory = os.open(path.parent, os.O_RDONLY)
+            try:
+                os.fsync(directory)
+            finally:
+                os.close(directory)
+    finally:
+        Path(name).unlink(missing_ok=True)
 
 
 def save_ledger(data: dict) -> None:
-    LEDGER.parent.mkdir(parents=True, exist_ok=True)
-    tmp = LEDGER.with_name(f"{LEDGER.name}.{os.getpid()}.tmp")
-    tmp.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp.replace(LEDGER)
+    _atomic_json(LEDGER, data)
 
 
 def safe_name(text: str) -> str:
@@ -113,14 +139,12 @@ def safe_name(text: str) -> str:
 def load_state(path: Path) -> dict:
     try:
         return json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except FileNotFoundError:
         return {"version": 1, "processed": {}, "ready": [], "pending": [], "quarantined": []}
 
 
 def save_state(path: Path, state: dict) -> None:
-    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")
-    tmp.write_text(json.dumps(state, ensure_ascii=False, indent=2), encoding="utf-8")
-    tmp.replace(path)
+    _atomic_json(path, state)
 
 
 def published_media(db_path: Path, *, include_scheduled: bool = False) -> dict[str, dict]:
@@ -137,12 +161,16 @@ def published_media(db_path: Path, *, include_scheduled: bool = False) -> dict[s
     """
     conn = sqlite3.connect(db_path)
     conn.row_factory = sqlite3.Row
+    columns = {row[1] for row in conn.execute("PRAGMA table_info(file_records)")}
     rows = conn.execute(
-        """
+        f"""
         SELECT c.id AS campaign_id,
                c.status AS campaign_status,
                c.metadata_json AS metadata_json,
                fr.filename AS filename,
+               fr.id AS file_record_id,
+               {"fr.sha256" if "sha256" in columns else "NULL"} AS sha256,
+               {"fr.size_bytes" if "size_bytes" in columns else "NULL"} AS size_bytes,
                MIN(CASE WHEN t.status = 'succeeded' THEN t.schedule_at END) AS first_success,
                MIN(t.schedule_at) AS first_schedule,
                MAX(t.schedule_at) AS last_schedule,
@@ -155,7 +183,7 @@ def published_media(db_path: Path, *, include_scheduled: bool = False) -> dict[s
         JOIN campaign_posts cp ON cp.campaign_id = c.id
         JOIN publish_job_targets t ON t.file_ref = 'campaign_post:' || cp.id
         WHERE c.status NOT IN ('draft', 'preparing', 'needs_review')
-        GROUP BY c.id, fr.filename
+        GROUP BY c.id, fr.id
         """
     ).fetchall()
     out: dict[str, dict] = {}
@@ -178,6 +206,9 @@ def published_media(db_path: Path, *, include_scheduled: bool = False) -> dict[s
             "campaign_id": row["campaign_id"],
             "status": row["campaign_status"],
             "filename": name,
+            "file_record_id": row["file_record_id"],
+            "sha256": row["sha256"],
+            "size_bytes": row["size_bytes"],
             "first_success": row["first_success"],
             "first_schedule": row["first_schedule"],
             "last_schedule": row["last_schedule"],
@@ -188,6 +219,8 @@ def published_media(db_path: Path, *, include_scheduled: bool = False) -> dict[s
         current = out.get(name)
         if current is None or int(candidate["campaign_id"]) > int(current["campaign_id"]):
             out[name] = candidate
+        elif candidate["campaign_id"] == current["campaign_id"]:
+            current["ambiguous"] = True
     conn.close()
     return out
 
@@ -289,14 +322,13 @@ def _drive_objects() -> list[str]:
     listed = _rclone(["lsjson", f"{REMOTE}:{INBOX_ROOT}", "--recursive", "--files-only"],
                      timeout=300)
     if listed.returncode != 0:
-        raise RuntimeError(f"rclone lsjson failed: {listed.stderr.strip()[-300:]}")
-    try:
-        entries = json.loads(listed.stdout or "[]")
-    except ValueError as exc:
-        raise RuntimeError(f"rclone returned invalid JSON: {exc}") from exc
+        raise RuntimeError("inbox listing failed")
+    entries = json.loads(listed.stdout)
+    if not isinstance(entries, list):
+        raise ValueError("invalid inbox listing")
     out = []
     for entry in entries:
-        path = str(entry.get("Path") or entry.get("Name") or "").replace("\\", "/")
+        path = str(entry.get("Path") or entry.get("Name") or "")
         if not path or Path(path).suffix.lower() not in MEDIA_SUFFIXES:
             continue
         if path.count("/") < 2:
@@ -305,106 +337,225 @@ def _drive_objects() -> list[str]:
     return out
 
 
+def _entry_digest(entry: dict) -> str:
+    return hashlib.sha256(json.dumps(entry, sort_keys=True, separators=(",", ":")).encode()).hexdigest()
+
+
 def plan_archives(db_path: Path, state_path: Path, *, from_drive: bool = False,
                   include_scheduled: bool = False) -> list[dict]:
     state = load_state(state_path)
     published = published_media(db_path, include_scheduled=include_scheduled)
-    plan: list[dict] = []
+    ledger = load_ledger()
+    candidates = {}
     for bucket in ("ready", "pending", "quarantined"):
         for entry in state.get(bucket, []):
-            remote_path = str(entry.get("remotePath") or "").strip()
-            if not remote_path or Path(remote_path).suffix.lower() not in MEDIA_SUFFIXES:
-                continue
-            campaign = published.get(Path(remote_path).name)
-            if campaign is None:
-                continue
-            archived, date_token = archive_name(remote_path, entry, campaign)
-            plan.append({
-                "bucket": bucket,
-                "published": bool(campaign.get("published")),
-                "remote_path": remote_path,
-                "archived": archived,
-                "campaign_id": campaign["campaign_id"],
-                "note": build_note(remote_path, entry, campaign, archived, db_path),
-                "entry_id": entry.get("id"),
-            })
-    if not from_drive:
-        return plan
+            path = entry.get("remotePath")
+            if path and Path(path).suffix.lower() in MEDIA_SUFFIXES:
+                if path in candidates:
+                    raise ValueError("ambiguous inbox path")
+                candidates[path] = (bucket, entry)
+    # A Drive-only item disappears from the listing on move. Replay the
+    # recorded destination even if a date/title subsequently changed.
+    for path, record in ledger.items():
+        if record.get("status") in {"pending", "verified"}:
+            candidates.setdefault(path, ("recovery", {"id": record.get("entry_id")}))
+    if from_drive:
+        paths = _drive_objects()
+        if len(paths) != len(set(paths)):
+            raise ValueError("ambiguous Drive path")
+        for path in paths:
+            candidates.setdefault(path, ("drive", {}))
 
-    # Reconcile the whole inbox against published campaigns, independent of
-    # state.json: media whose queue entry was lost, hand-submitted, or archived
-    # before this module existed still clutters the operator's Drive folder.
-    queued = {item["remote_path"] for item in plan}
-    for remote_path in _drive_objects():
-        if remote_path in queued:
+    plan = []
+    for path, (bucket, entry) in candidates.items():
+        campaign = published.get(Path(path).name)
+        if not campaign or campaign.get("ambiguous"):
             continue
-        campaign = published.get(Path(remote_path).name)
-        if campaign is None:
-            continue
-        archived, _ = archive_name(remote_path, {}, campaign)
+        record = ledger.get(path, {})
+        # The fingerprint covers claim/attempt changes without storing the
+        # watcher entry (which can contain private copy) in the ledger.
+        archived = record.get("archived") or archive_name(path, entry, campaign)[0]
         plan.append({
-            "bucket": "drive",
-            "published": bool(campaign.get("published")),
-            "remote_path": remote_path,
-            "archived": archived,
-            "campaign_id": campaign["campaign_id"],
-            "note": build_note(remote_path, {}, campaign, archived, db_path),
-            "entry_id": None,
+            "bucket": bucket, "remote_path": path, "entry_id": entry.get("id"),
+            "entry_digest": record.get("entry_digest") if bucket == "recovery" else _entry_digest(entry),
+            "published": campaign["published"], "campaign_id": campaign["campaign_id"],
+            "file_record_id": campaign["file_record_id"], "archived": archived,
+            "sha256": campaign["sha256"], "size_bytes": campaign["size_bytes"],
+            "note": build_note(path, entry, campaign, archived, db_path),
         })
     return plan
 
 
-def apply_archive(item: dict, state_path: Path, *, dry_run: bool = False) -> str | None:
-    """Move one object and write its note. Returns an error string or None."""
-    source = f"{REMOTE}:{INBOX_ROOT}/{item['remote_path']}"
-    dest = f"{ARCHIVE_DIR}/{item['archived']}"
-    if dry_run:
-        return None
-    moved = _rclone(["moveto", source, dest])
-    if moved.returncode != 0:
-        return f"move failed for {item['remote_path']}: {moved.stderr.strip()[-300:]}"
-    note_path = Path("/tmp") / f"sau-inbox-archive-{os.getpid()}-{abs(hash(item['archived']))}.txt"
-    note_path.write_text(item["note"], encoding="utf-8")
-    try:
-        copied = _rclone(["copyto", str(note_path), f"{dest}.txt"])
-        if copied.returncode != 0:
-            return f"note upload failed for {item['archived']}: {copied.stderr.strip()[-300:]}"
-    finally:
-        note_path.unlink(missing_ok=True)
+class _ArchiveError(RuntimeError):
+    """Fixed operator messages, never provider output or media identifiers."""
 
-    # Network transfer is finished before taking the same short state lock as
-    # the watcher, API and autopublisher. Re-read only after acquiring it, so a
-    # concurrent claim, rejection or newly ingested item cannot be overwritten.
+
+def _paths(path: str, name: str) -> tuple[str, str]:
+    if (not INBOX_ROOT or not re.fullmatch(r"[\w. ][\w. -]*", REMOTE) or "/" in name
+            or any(part in {"", ".", ".."} or re.search(r"[\\:\x00-\x1f]", part)
+                   for part in (INBOX_ROOT + "/" + path + "/" + name).split("/"))
+            or Path(path).suffix.lower() not in MEDIA_SUFFIXES
+            or Path(path).suffix.lower() != Path(name).suffix.lower()):
+        raise _ArchiveError("unsafe archive path")
+    return f"{REMOTE}:{INBOX_ROOT}/{path}", f"{ARCHIVE_DIR}/{name}"
+
+
+def _stat(remote: str) -> dict | None:
+    """Only explicit not-found is absence. Never fall back to size/MD5."""
+    result = _rclone(["lsjson", remote, "--stat", "--hash"], timeout=90)
+    if result.returncode in (3, 4):  # rclone: directory / file not found
+        return None
+    if result.returncode:
+        raise _ArchiveError("remote stat failed")
+    data = json.loads(result.stdout)
+    if (not isinstance(data, dict) or data.get("IsDir", False) is not False
+            or (data.get("ID") is not None and not isinstance(data["ID"], str))
+            or data.get("Name", remote.rsplit("/", 1)[1]) != remote.rsplit("/", 1)[1]
+            or type(data.get("Size")) is not int or data["Size"] <= 0
+            or not isinstance(data.get("Hashes"), dict)):
+        raise _ArchiveError("invalid object evidence")
+    hashes = [value for key, value in data["Hashes"].items() if key.lower() in {"sha256", "sha-256"}]
+    if not hashes or not all(isinstance(v, str) and re.fullmatch(r"[A-Fa-f0-9]{64}", v)
+                             and v.lower() == hashes[0].lower() for v in hashes):
+        raise _ArchiveError("missing or conflicting SHA256")
+    facts = {"size_bytes": data["Size"], "sha256": hashes[0].lower()}
+    if data.get("ID"):
+        facts["object_id"] = data["ID"]
+    return facts
+
+
+def _matches(actual: dict | None, expected: dict) -> bool:
+    return bool(actual and type(expected.get("size_bytes")) is int
+                and actual["size_bytes"] == expected["size_bytes"]
+                and actual["sha256"] == expected.get("sha256")
+                and ("object_id" not in expected or actual.get("object_id") == expected["object_id"]))
+
+
+def _note_facts(note: bytes) -> dict:
+    return {"size_bytes": len(note), "sha256": hashlib.sha256(note).hexdigest()}
+
+
+def _copy_note(note: bytes, dest: str, *, refresh: bool = False) -> None:
+    # A verified scheduled note may be superseded. Preserve even a racing
+    # edit in a unique sibling backup directory. Initial copies never replace.
+    flags = (["--checksum", "--backup-dir", f"{REMOTE}:sau/published/note-backups/{uuid.uuid4().hex}"]
+             if refresh else ["--immutable", "--ignore-existing"])
+    with tempfile.TemporaryDirectory() as folder:
+        local = Path(folder) / "note.txt"
+        local.write_bytes(note)
+        if _rclone(["copyto", str(local), dest, *flags]).returncode:
+            raise _ArchiveError("note upload failed")
+
+
+def _now() -> str:
+    return datetime.now(timezone.utc).replace(tzinfo=None).isoformat(timespec="seconds")
+
+
+def _finish_queue(item: dict, state_path: Path) -> None:
+    # No transfers under the watcher's lock. Remove only the exact queue
+    # generation; another item can reuse either the name or the id.
     from myUtils.inbox_autopublish import _state_lock
 
     with _state_lock(state_path):
         state = load_state(state_path)
-        removed = False
-        for bucket in ("ready", "pending", "quarantined"):
-            keep = []
-            for entry in state.get(bucket, []):
-                same = (
-                    str(entry.get("remotePath") or "") == item["remote_path"]
-                    or (item.get("entry_id") and entry.get("id") == item["entry_id"])
-                )
-                if same:
-                    removed = True
-                    continue
-                keep.append(entry)
-            state[bucket] = keep
-        ledger = load_ledger()
-        ledger[item["remote_path"]] = {
-            "archived": item["archived"],
-            "campaign_id": item["campaign_id"],
-            "published_at_archive": bool(item.get("published")),
-            "archived_at": datetime.now(timezone.utc).replace(tzinfo=None).isoformat(timespec="seconds"),
-        }
+        matches = [(bucket, entry) for bucket in ("ready", "pending", "quarantined")
+                   for entry in state.get(bucket, []) if entry.get("remotePath") == item["remote_path"]]
+        if not matches:
+            return
+        if (len(matches) != 1 or matches[0][1].get("id") != item.get("entry_id") or item.get("bucket") == "drive"
+                or (item.get("entry_digest") and _entry_digest(matches[0][1]) != item["entry_digest"])):
+            raise _ArchiveError("queue identity changed")
+        bucket, entry = matches[0]
+        state[bucket].remove(entry)
+        state.setdefault("processed", {})[f"drive:{item['remote_path']}"] = _now()
+        save_state(state_path, state)
+
+
+def _reconcile(item: dict, state_path: Path) -> None:
+    path, name = item["remote_path"], item["archived"]
+    source, dest = _paths(path, name)
+    note = item["note"].encode("utf-8")
+    if not note:
+        raise _ArchiveError("empty archive note")
+    ledger = load_ledger()
+    record = ledger.get(path)
+    identity = {"source": source, "destination": dest, "archived": name,
+                "campaign_id": item["campaign_id"], "file_record_id": item.get("file_record_id"),
+                "entry_id": item.get("entry_id"), "entry_digest": item.get("entry_digest")}
+    if record is not None and (record.get("status") not in {"pending", "verified", "complete"}
+                               or any(record.get(k) != v for k, v in identity.items())):
+        raise _ArchiveError("archive identity conflict")
+    if any(key != path and row.get("archived") == name for key, row in ledger.items()):
+        raise _ArchiveError("archive name reserved")
+
+    original = _stat(source)
+    archived = _stat(dest)
+    if record is None:
+        if not original or archived:
+            raise _ArchiveError("missing source or occupied destination")
+        record = {**identity, **original, "status": "pending", "started_at": _now(),
+                  "published_at_archive": bool(item.get("published")), "note_facts": _note_facts(note)}
+    if ((item.get("sha256") is not None and item["sha256"].lower() != record.get("sha256"))
+            or (item.get("size_bytes") is not None and (type(item["size_bytes"]) is not int
+                                                       or item["size_bytes"] != record.get("size_bytes")))):
+        raise _ArchiveError("registered media conflict")
+    # A scheduled campaign can finish between an ambiguous move and replay.
+    # Only advance a not-yet-written note for the exact pinned campaign.
+    if (record["status"] == "pending" and record.get("published_at_archive") is False
+            and item.get("published") and item.get("file_record_id") is not None
+            and _stat(dest + ".txt") is None and _matches(original or archived, record)):
+        record.update(note_facts=_note_facts(note), published_at_archive=True)
         save_ledger(ledger)
-        if removed:
-            state.setdefault("processed", {})[f"drive:{item['remote_path']}"] = (
-                datetime.now(timezone.utc).replace(tzinfo=None).isoformat(timespec="seconds")
-            )
-            save_state(state_path, state)
+    if original:
+        if (archived or record["status"] != "pending" or not _matches(original, record)
+                or _stat(dest + ".txt") or record.get("note_facts") != _note_facts(note)):
+            raise _ArchiveError("source changed or destination occupied")
+        if path not in ledger:
+            ledger[path] = record
+            save_ledger(ledger)  # durable BEFORE the first mutating command
+        if not _matches(_stat(source), record):
+            raise _ArchiveError("source changed before move")
+        if _rclone(["moveto", source, dest, "--immutable", "--ignore-existing"]).returncode:
+            raise _ArchiveError("remote move inconclusive")
+        archived = _stat(dest)
+        if _stat(source) is not None:
+            raise _ArchiveError("source still present")
+    if not _matches(archived, record):
+        raise _ArchiveError("archive verification failed")
+
+    sidecar = _stat(dest + ".txt")
+    if sidecar is None and record["status"] == "pending":
+        if record["note_facts"] != _note_facts(note):
+            raise _ArchiveError("pending note changed")
+        _copy_note(note, dest + ".txt")
+        sidecar = _stat(dest + ".txt")
+    if not _matches(sidecar, record["note_facts"]):
+        raise _ArchiveError("archive note verification failed")
+    if record["status"] == "complete":
+        return
+    if record["status"] == "pending":
+        record.update(status="verified", archived_at=_now(), note_destination=dest + ".txt")
+        save_ledger(ledger)
+    _finish_queue(item, state_path)
+    record["status"] = "complete"
+    save_ledger(ledger)
+
+
+def apply_archive(item: dict, state_path: Path, *, dry_run: bool = False) -> str | None:
+    """Serialize archivers on a separate journal lock, not the watcher lock."""
+    if dry_run:
+        return None
+    from myUtils.inbox_autopublish import _state_lock
+
+    try:
+        if LEDGER.with_suffix(".lock").resolve() == state_path.with_suffix(".lock").resolve():
+            raise _ArchiveError("archive and watcher locks must be distinct")
+        with _state_lock(LEDGER):
+            _reconcile(item, state_path)
+    except _ArchiveError as exc:
+        return f"move failed: {exc}"
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, subprocess.SubprocessError):
+        return "move failed: archive evidence or I/O unavailable"
     return None
 
 
@@ -416,37 +567,54 @@ def refresh_published_notes(db_path: Path, *, dry_run: bool = False) -> list[str
     "scheduled, not published yet". When the campaign finishes, the note should
     say so — and carry the final per-platform copy.
     """
-    ledger = load_ledger()
-    if not ledger:
+    from myUtils.inbox_autopublish import _state_lock
+
+    snapshot = load_ledger()
+    if not snapshot:
         return []
     published = published_media(db_path)  # strict: finished only
     errors: list[str] = []
-    for remote_path, record in list(ledger.items()):
-        if record.get("published_at_archive"):
+    for remote_path, record in snapshot.items():
+        if record.get("published_at_archive") or record.get("status", "complete") != "complete":
             continue
         campaign = published.get(Path(remote_path).name)
-        if campaign is None:
+        if (not campaign or campaign.get("ambiguous") or record.get("campaign_id") != campaign["campaign_id"]
+                or not record.get("archived")):
             continue
-        archived = record.get("archived") or f"{Path(remote_path).stem}.txt"
-        note = build_note(remote_path, {}, campaign, archived, db_path)
         if dry_run:
-            print(f"  would refresh note for {archived}")
+            print("  would refresh an archive note")
             continue
-        note_path = Path("/tmp") / f"sau-archive-refresh-{os.getpid()}-{abs(hash(archived))}.txt"
-        note_path.write_text(note, encoding="utf-8")
         try:
-            copied = _rclone(["copyto", str(note_path), f"{ARCHIVE_DIR}/{archived}.txt"])
-            if copied.returncode != 0:
-                errors.append(f"{archived}: {copied.stderr.strip()[-200:]}")
-                continue
-        finally:
-            note_path.unlink(missing_ok=True)
-        record["published_at_archive"] = True
-        record["note_refreshed_at"] = datetime.now(timezone.utc).replace(
-            tzinfo=None).isoformat(timespec="seconds")
-        ledger[remote_path] = record
-        save_ledger(ledger)
-        print(f"  refreshed note for {archived} (campaign {record.get('campaign_id')} published)")
+            archived = record["archived"]
+            source, dest = _paths(remote_path, archived)
+            note = build_note(remote_path, {}, campaign, archived, db_path).encode("utf-8")
+            expected = _note_facts(note)
+            with _state_lock(LEDGER):
+                ledger = load_ledger()
+                if ledger.get(remote_path) != record:
+                    continue
+                if "status" not in record:
+                    # No ownership proof on legacy sidecars. Write a distinct,
+                    # content-addressed note rather than overwriting them.
+                    target = f"{dest}.published.{expected['sha256']}.txt"
+                    _copy_note(note, target)
+                else:
+                    if (source != record["source"] or dest != record["destination"]
+                            or not _matches(_stat(dest), record)):
+                        raise _ArchiveError("archive identity conflict")
+                    target = dest + ".txt"
+                    previous = _stat(target)
+                    if not _matches(previous, expected):
+                        if not _matches(previous, record["note_facts"]):
+                            raise _ArchiveError("archive note changed")
+                        _copy_note(note, target, refresh=True)
+                        if not _matches(_stat(target), expected):
+                            raise _ArchiveError("archive note verification failed")
+                ledger[remote_path].update(published_at_archive=True, note_refreshed_at=_now(),
+                                           note_destination=target, note_facts=expected)
+                save_ledger(ledger)
+        except (_ArchiveError, OSError, ValueError, TypeError, KeyError, subprocess.SubprocessError):
+            errors.append("archive note refresh failed")
     return errors
 
 
@@ -463,17 +631,21 @@ def main(argv: list[str] | None = None) -> int:
     args = ap.parse_args(argv)
 
     if not args.db.exists():
-        print(f"database not found: {args.db}", file=sys.stderr)
+        print("database not found", file=sys.stderr)
         return 2
-    plan = plan_archives(args.db, args.state, from_drive=args.from_drive,
-                         include_scheduled=args.include_scheduled)
+    try:
+        plan = plan_archives(args.db, args.state, from_drive=args.from_drive,
+                             include_scheduled=args.include_scheduled)
+    except (OSError, ValueError, TypeError, KeyError, RuntimeError, subprocess.SubprocessError):
+        print("archive plan unavailable; check state, journal and listing", file=sys.stderr)
+        return 1
     if not plan:
         print("nothing to archive")
         return 0
     print(f"{len(plan)} published inbox object(s) to archive")
     errors: list[str] = []
     for item in plan[: args.limit]:
-        print(f"  {item['remote_path']} -> {item['archived']} (campaign {item['campaign_id']})")
+        print("  checking archive item")
         if args.dry_run:
             continue
         error = apply_archive(item, args.state)

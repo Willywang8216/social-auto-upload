@@ -89,7 +89,7 @@ def run_subprocess(command: Sequence[str], **kwargs) -> subprocess.CompletedProc
     ``ffprobe`` is cheap and is skipped, so a probe never waits behind an
     encode. Every actual ffmpeg invocation is gated.
     """
-    from myUtils import media_prep
+    from myUtils import media_prep, stage_timing
 
     exe = PurePath(str(command[0])).name if command else ""
 
@@ -114,7 +114,7 @@ def run_subprocess(command: Sequence[str], **kwargs) -> subprocess.CompletedProc
             ) from None
 
     if exe.startswith("ffmpeg"):
-        with media_prep.encode_slot():
+        with media_prep.encode_slot(), stage_timing.measure("encode"):
             return _run()
     return _run()
 

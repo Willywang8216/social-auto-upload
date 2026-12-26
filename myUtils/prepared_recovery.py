@@ -226,8 +226,7 @@ def install_parts(conn, target, parts: list[dict], schedules: list[str], generat
     base = {**copy.deepcopy(prior), "recovery_generation": generation,
             "provider_budget_baseline": prior.get("provider_budget_baseline", target["attempts"]),
             "previous_failure": jobs._prior_target_history(target)}
-    conn.execute("UPDATE publish_job_targets SET checkpoint_json=? WHERE id=?", (
-        _checkpoint(jobs, {**base, "payload": parts[0]}), target["id"]))
+    jobs.install_prepared_checkpoint(conn, target, _checkpoint(jobs, {**base, 'payload': parts[0]}))
     installed = [target["id"]]
     original_post_id = parts[0].get("campaignPostId")
     original_post = None

@@ -138,12 +138,37 @@ class ArchiveNameTests(unittest.TestCase):
         self.assertEqual(name, "截圖3_NSFW_20261030.jpg")
 
 
+def _verified_drive(relative_path, transfer_done=None):
+    """A real move changes both subsequent stats, including the note digest."""
+    import hashlib
+    from types import SimpleNamespace
+
+    objects = {f'{inbox_archive.REMOTE}:{inbox_archive.INBOX_ROOT}/{relative_path}': b'synthetic media'}
+
+    def transfer(args, **kwargs):
+        cmd, path = args[:2]
+        if cmd == 'lsjson':
+            if path not in objects:
+                return SimpleNamespace(returncode=4, stderr='', stdout='')
+            data = objects[path]
+            facts = {'Size': len(data), 'Hashes': {'SHA-256': hashlib.sha256(data).hexdigest()}}
+            return SimpleNamespace(returncode=0, stderr='', stdout=json.dumps(facts))
+        assert cmd in ('moveto', 'copyto') and args[2] not in objects
+        objects[args[2]] = objects.pop(path) if cmd == 'moveto' else Path(path).read_bytes()
+        if cmd == 'copyto' and transfer_done is not None:
+            transfer_done.set()
+        return SimpleNamespace(returncode=0, stderr='', stdout='')
+
+    return transfer
+
+
 class PlanAndApplyTests(unittest.TestCase):
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
         self.db = Path(self.tmp.name) / "db.sqlite"
         self.state = Path(self.tmp.name) / "state.json"
+        self.enterContext(patch.object(inbox_archive, 'LEDGER', self.state.with_name('ledger.json')))
         _db(self.db)
         _campaign(self.db, campaign_id=9, filename="Published clip__sfw.mp4",
                   title="Published clip", statuses=["succeeded"])
@@ -184,8 +209,7 @@ class PlanAndApplyTests(unittest.TestCase):
 
     def test_successful_move_drops_the_entry_and_marks_it_processed(self):
         plan = inbox_archive.plan_archives(self.db, self.state)
-        ok = type("Result", (), {"returncode": 0, "stderr": "", "stdout": ""})()
-        with patch.object(inbox_archive, "_rclone", return_value=ok):
+        with patch.object(inbox_archive, '_rclone', _verified_drive(plan[0]['remote_path'])):
             error = inbox_archive.apply_archive(plan[0], self.state)
         self.assertIsNone(error)
         state = json.loads(self.state.read_text())
@@ -195,7 +219,6 @@ class PlanAndApplyTests(unittest.TestCase):
 
 def test_archive_honors_shared_lock_and_preserves_concurrent_publish_claim(tmp_path, monkeypatch):
     import threading
-    from types import SimpleNamespace
     from myUtils import inbox_autopublish
 
     state_path = tmp_path / 'state.json'
@@ -208,10 +231,7 @@ def test_archive_honors_shared_lock_and_preserves_concurrent_publish_claim(tmp_p
     read_started = threading.Event()
     original_load = inbox_archive.load_state
 
-    def fake_transfer(args, **kwargs):
-        if args[0] == 'copyto':
-            transfer_done.set()
-        return SimpleNamespace(returncode=0, stderr='', stdout='')
+    fake_transfer = _verified_drive('nw/video/done.mp4', transfer_done)
 
     def observed_load(path):
         read_started.set()

@@ -21,6 +21,8 @@
 set -euo pipefail
 umask 077
 
+if [[ "${1:-}" == --dry-run ]]; then echo 'DRY RUN: would check origin, capacity and run exact revision gates'; exit 0; fi
+[[ $# == 0 || ( $# == 1 && "$1" == --force ) ]] || exit 2
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 LOG_DIR="$ROOT/logs"
 LOG="$LOG_DIR/gate-new-revision.log"
@@ -31,12 +33,23 @@ GATE_BUDGET_SECONDS="${SAU_GATE_BUDGET_SECONDS:-5400}"
 
 mkdir -p "$LOG_DIR"
 log() { printf '[%s] %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*" >>"$LOG"; }
+beat() { "${SAU_RELEASE_PYTHON:-python3}" "$ROOT/scripts/ops_watchdog.py" "$ROOT" beat gate "$1" "${TARGET:-}" || log 'heartbeat unavailable'; }
 
 # One run at a time; a later tick skips rather than queueing behind a long gate.
 exec 9>"$LOCK"
 if ! flock -n 9; then
+  beat locked
   exit 0
 fi
+OUTCOME=failed
+finish_tick() {
+  local rc=$?
+  if (( rc != 0 )); then OUTCOME=failed; fi
+  beat "$OUTCOME"
+  if declare -F cleanup_containers >/dev/null; then cleanup_containers; fi
+}
+trap finish_tick EXIT
+beat start
 
 cd "$ROOT"
 FORCE="${1:-}"
@@ -44,13 +57,17 @@ FORCE="${1:-}"
 if [[ "$FORCE" != "--force" ]]; then
   # A deploy in progress owns the checkout; never gate underneath it.
   if [[ -e "$ROOT/db/publish.pause" || -e "$LOG_DIR/release-staged.json" ]]; then
+    OUTCOME=paused
     exit 0
   fi
 fi
 
-git fetch -q origin || { log "git fetch failed; retrying next tick"; exit 0; }
+beat fetch
+git fetch -q origin || { OUTCOME=fetch_failed; log "git fetch failed; retrying next tick"; exit 0; }
 TARGET="$(git rev-parse origin/main)"
 SHORT="${TARGET:0:12}"
+[[ "$TARGET" =~ ^[0-9a-f]{40}$ ]]
+beat identity
 
 # Remove this run's gate containers whatever the outcome. The success path
 # already pruned them, but a *failed* gate kept its containers: nine of them had
@@ -61,17 +78,18 @@ cleanup_containers() {
   docker ps -aq --filter "name=sau-gates-${SHORT}-" --filter status=exited 2>/dev/null \
     | xargs -r docker rm -f >/dev/null 2>&1 || true
 }
-trap cleanup_containers EXIT
 RECEIPTS="$LOG_DIR/releases/gates/$TARGET"
 
 if [[ -f "$RECEIPTS/backend-3.12.json" && -f "$RECEIPTS/backend-3.13.json" \
       && -f "$RECEIPTS/frontend.json" && "$FORCE" != "--force" ]]; then
+  OUTCOME=success
   exit 0
 fi
 
 # Only gate what the watcher would deploy: a commit on our own line of history.
 LOCAL_HEAD="$(git rev-parse HEAD)"
 if ! git merge-base --is-ancestor "$LOCAL_HEAD" "$TARGET"; then
+  OUTCOME=diverged
   log "origin/main=$SHORT is not a descendant of local HEAD; refusing to gate"
   exit 0
 fi
@@ -102,11 +120,13 @@ log "gating $SHORT (budget ${GATE_BUDGET_SECONDS}s)"
 # require under the same output directory.
 run_component() {
   local component="$1"
+  beat "launch-$component"
   bash "$ROOT/scripts/vps-gates.sh" "$TARGET" "$component" "$IMAGE_ID" "$RULES" "$OUT" >/dev/null
 }
 
 wait_component() {
   local component="$1"
+  beat "wait-$component"
   local name="sau-gates-${SHORT}-${component//./-}"
   # Bounded: a hung container must not hold the lock (and the cron slot) all day.
   timeout "$GATE_BUDGET_SECONDS" docker wait "$name" >/dev/null 2>&1 || true
@@ -158,6 +178,7 @@ for component in frontend backend-3.12 backend-3.13; do
   [[ -f "$OUT/$component.json" ]] || { log "$component receipt missing; not publishing"; exit 1; }
 done
 
+beat publish_receipts
 mkdir -p "$RECEIPTS"
 cp -a "$OUT/." "$RECEIPTS/"
 # Hygiene: the debris this run just created. Stopped gate containers, the build
@@ -171,3 +192,4 @@ ls -1dt "$ROOT/backups/releases"/*/ 2>/dev/null | tail -n +6 | xargs -r rm -rf
 log "post-gate cleanup done (gate containers, build cache, bundle retention)"
 
 log "receipts ready for $SHORT; ci-watch will deploy on its next tick"
+OUTCOME=success

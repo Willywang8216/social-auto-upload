@@ -11,6 +11,7 @@ across Facebook, Instagram, Threads, Telegram, Bluesky and TikTok.
 from __future__ import annotations
 
 import sqlite3
+from contextlib import closing
 import tempfile
 import unittest
 from pathlib import Path
@@ -33,7 +34,8 @@ class PrepGateTests(unittest.TestCase):
         conn.execute("INSERT INTO profiles (id,name,slug) VALUES (1,'fixture','fixture')")
         conn.execute("INSERT INTO media_groups (id,name) VALUES (1,'fixture')")
         conn.execute("INSERT INTO publish_jobs (id,status,total_targets,idempotency_key,profile_id,platform,payload_json,created_at) "
-                     "VALUES (1,'pending',4,'k',1,'facebook','{}','2020-01-01')")
+                     "VALUES (1,'pending',4,'k',1,'facebook',?,'2020-01-01')",
+                     ('{"artifacts":[{"local_path":"sfw_example.mp4"}]}',))
         for campaign_id, status in ((10, "preparing"), (11, "publishing"), (12, "needs_review")):
             conn.execute("INSERT INTO campaigns (id,profile_id,media_group_id,status) VALUES (?,1,1,?)", (campaign_id, status))
             conn.execute("INSERT INTO campaign_posts (id,campaign_id,platform) VALUES (?,?,'facebook')", (campaign_id, campaign_id))
@@ -45,7 +47,7 @@ class PrepGateTests(unittest.TestCase):
         # a legacy target: file_ref is a path, not a campaign post
         conn.execute(
             "INSERT INTO publish_job_targets (id, job_id, account_ref, file_ref, status, schedule_at)"
-            " VALUES (99,1,'cookie-99.json','videoFile/old.mp4','pending','2020-01-01T00:00:00')"
+            " VALUES (99,1,'cookie-99.json','videoFile/sfw_example.mp4','pending','2020-01-01T00:00:00')"
         )
         conn.commit()
         conn.close()
@@ -59,6 +61,12 @@ class PrepGateTests(unittest.TestCase):
 
     def test_a_needs_review_campaign_is_not_claimable(self):
         self.assertNotIn(12, self._claimed())
+
+    def test_unknown_or_conflicting_media_is_not_claimed(self):
+        with closing(sqlite3.connect(self.db)) as conn, conn:
+            conn.execute("UPDATE publish_jobs SET payload_json='{}'")
+            conn.execute("UPDATE publish_job_targets SET file_ref='videoFile/old.mp4' WHERE id=99")
+        self.assertEqual(self._claimed(), set())
 
     def test_a_publishing_campaign_is_claimable(self):
         self.assertIn(11, self._claimed())

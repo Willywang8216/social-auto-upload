@@ -15,6 +15,7 @@ import sqlite3
 import tempfile
 import time
 import unittest
+from contextlib import closing
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from unittest.mock import patch
@@ -56,6 +57,8 @@ class CollectorTests(unittest.TestCase):
         }), encoding="utf-8")
         self.db = root / "db.sqlite"
         _db(self.db)
+        self.enterContext(patch.object(pipeline_monitor, '_load_dotenv'))
+        self.canary = self.enterContext(patch('myUtils.credential_health.run_sweep'))
 
     def _collect(self, **kwargs):
         # The health and STT checks both hit the network. A test must not depend
@@ -120,7 +123,7 @@ class CollectorTests(unittest.TestCase):
 
     def _campaign_days_ago(self, days: float) -> None:
         created = (datetime.now(timezone.utc) - timedelta(days=days)).isoformat()
-        with sqlite3.connect(self.db) as conn:
+        with closing(sqlite3.connect(self.db)) as conn, conn:
             conn.execute(
                 "INSERT INTO campaigns (profile_id, media_group_id, status, created_at) "
                 "VALUES (1,1,'published',?)",
@@ -140,19 +143,81 @@ class CollectorTests(unittest.TestCase):
         self._health(ready=0, pending=0)
         self.assertNotIn("intake", self._collect())
 
-    def test_waiting_input_without_a_campaign_is_reported(self):
-        self._campaign_days_ago(3)
-        self._health(ready=2, pending=1)
-        problems = self._collect()
-        self.assertIn("intake", problems)
-        self.assertIn("3 inbox item(s) wait", problems["intake"][0])
+    def _state(self, *, ready=(), pending=()):
+        self._health(ready=len(ready), pending=len(pending))
+        (self.inbox / 'state.json').write_text(json.dumps(dict(ready=ready, pending=pending)), encoding='utf-8')
 
-    def test_month_long_empty_inbox_gets_one_clear_nudge(self):
+    def test_first_campaign_uses_oldest_input_even_if_another_brand_is_active(self):
+        now = datetime(2030, 1, 6)
+        self._health(last_success_epoch=now.replace(tzinfo=timezone.utc).timestamp())
+        self._state(ready=[
+            {'profileIds': [3], 'createdAt': '2030-01-03T23:00:00Z', 'autoPublishAt': '2030-01-04T23:00:00Z'},
+            {'profileIds': [3], 'createdAt': '2030-01-03T08:00:00+08:00', 'topic': 'SECRET'},
+            {'profileIds': [1], 'createdAt': '2030-01-04T00:00:00Z'},  # 48h boundary
+            {'profileIds': [1], 'createdAt': '2030-01-01', 'autoPublishAt': '2030-01-06T01:00:00Z'},
+        ], pending=[{'persona': 'teaching', 'at': '2030-01-03T22:00:00Z', 'reason': 'SECRET'}])
+        with patch.object(pipeline_monitor, '_now', return_value=now):
+            before = self._collect()['intake']
+            self._campaign_days_ago(0)
+            self.assertEqual(self._collect()['intake'], before)
+        self.assertEqual(len(before), 2)
+        self.assertIn('profile 3: 2 overdue ready', before[0])
+        self.assertIn('2030-01-03T00:00:00Z', before[0])
+        self.assertIn('teaching: 1 overdue pending', before[1])
+        self.assertNotIn('SECRET', str(before))
+
+    def test_countdown_and_unknown_age_are_not_stalled_intake(self):
+        self._campaign_days_ago(40)
+        self._health(ready=1, pending=0)
+        self.assertNotIn('intake', self._collect())
+        now = datetime.now(timezone.utc)
+        self._state(ready=[{'createdAt': now.isoformat(), 'autoPublishAt': (now + timedelta(days=1)).isoformat()},
+                           {'createdAt': 'bad'}])
+        self.assertNotIn('intake', self._collect())
+
+    def test_bad_watcher_only_reports_heartbeat_not_stale_backlog_or_quarantine(self):
+        self._state(ready=[{'createdAt': '2020-01-01', 'profileIds': [1, 3]}])
+        self._health(quarantined=2)
+        self.assertEqual(set(self._collect()), {'inbox-quarantine', 'intake'})
+        for stamp in (time.time() - 60 * 21, time.time() + 3600, 'invalid', None):
+            self._health(last_success_epoch=stamp)
+            self.assertEqual(set(self._collect()), {'inbox-watcher'})
+
+    def _status(self, *args):
+        with patch.object(pipeline_monitor, '_check_healthz', return_value=None), \
+             patch.object(pipeline_monitor, '_check_stt', return_value=[]), \
+             patch('sys.stderr', new_callable=io.StringIO) as err, patch('sys.stdout', new_callable=io.StringIO) as out:
+            rc = pipeline_monitor.main(['--status', '--db', str(self.db), '--repo', str(self.repo),
+                                        '--inbox', str(self.inbox), *args])
+        self.canary.assert_not_called()
+        return rc, out.getvalue().strip(), err.getvalue()
+
+    def test_month_long_empty_inbox_is_informational_only(self):
         self._campaign_days_ago(40)
         self._health(ready=0, pending=0)
-        problems = self._collect()
-        self.assertIn("intake", problems)
-        self.assertIn("idle, not failing", problems["intake"][0])
+        self.assertEqual(self._collect(), {})
+        with patch.object(pipeline_monitor, '_check_disk', return_value=[]):
+            rc, out, err = self._status()
+        self.assertEqual((rc, out), (0, 'healthy'))
+        self.assertIn('idle, not failing', err)
+
+    def test_disk_defaults_overrides_and_rejected_limits(self):
+        from types import SimpleNamespace
+        with patch('os.statvfs', create=True, return_value=SimpleNamespace(f_blocks=100, f_frsize=1, f_bavail=23)):
+            self.assertIn('77%', self._status()[1])
+            self.assertEqual(self._status('--disk-warn', '80', '--disk-crit', '90')[0], 0)
+            self.assertIn('failing', self._status('--disk-warn', '70', '--disk-crit', '77')[1])
+            for warn, crit in [('80', '80'), ('nan', '90'), ('50', '101')]:
+                with self.assertRaises(SystemExit):
+                    self._status('--disk-warn', warn, '--disk-crit', crit)
+        # The Windows fallback must apply the very same warning/critical cutoffs.
+        with patch.object(pipeline_monitor, 'os', SimpleNamespace()), \
+             patch.object(pipeline_monitor.shutil, 'disk_usage') as usage:
+            for percent in (74, 75, 77, 85):
+                usage.return_value = SimpleNamespace(total=100, free=100 - percent)
+                findings = pipeline_monitor._check_disk(self.repo)
+                self.assertEqual(bool(findings), percent >= 75)
+                self.assertEqual('failing' in str(findings), percent >= 85)
 
     def test_needs_review_campaign_is_reported(self):
         from datetime import datetime, timezone

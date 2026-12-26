@@ -12,9 +12,13 @@ def test_a_filename_without_the_sfw_tag_rates_nsfw():
     assert jobs._payload_rating(_payload("/x/episode__nsfw-video.mp4")) == "nsfw"
 
 
-def test_an_explicit_sfw_label_overrides_the_filename():
+def test_an_explicit_sfw_label_cannot_override_conflicting_media():
     payload = _payload("/x/episode__nsfw-video.mp4", contentRating="sfw")
-    assert jobs._payload_rating(payload) == "sfw"
+    assert jobs._payload_rating(payload) == 'nsfw'
+    assert jobs._payload_rating(_payload('/x/unknown.mp4', contentRating='sfw')) == 'nsfw'
+    assert jobs._payload_rating(_payload('/x/sfw_morning.mp4', contentRating='sfw', sfwFlag='nsfw')) == 'nsfw'
+    assert jobs._payload_rating({'artifacts': [None]}) == 'nsfw'
+    assert jobs._nsfw_platform_blocked('facebook', 'unlabelled')
 
 
 def test_an_explicit_nsfw_label_overrides_a_clean_filename():

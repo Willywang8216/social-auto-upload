@@ -4629,11 +4629,11 @@ def publish_center_submit():
         data = _read_json_body()
         result = publish_services.submit_publish(
             profile_ids=data.get("profileIds") or [],
-            selected_account_ids=data.get("selectedAccountIds") or None,
+            selected_account_ids=data.get("selectedAccountIds"),
             media_file_paths=data.get("mediaFilePaths") or [],
             brief=data.get("brief") or "",
             options=data.get("options") or {},
-            schedule=data.get("schedule") or None,
+            schedule=data.get("schedule"),
             account_drafts=data.get("accountDrafts") or {},
             tiktok_post_settings=data.get("tiktokPostSettings") or {},
             submission_id=data.get("submissionId"),

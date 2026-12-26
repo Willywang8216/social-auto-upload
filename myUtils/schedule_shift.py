@@ -231,10 +231,12 @@ def _effective_statuses(scope: ShiftScope) -> tuple[list[str], list[str]]:
     if not scope.include_terminal:
         dropped = [s for s in statuses if s in TERMINAL_STATUSES]
         statuses = [s for s in statuses if s not in TERMINAL_STATUSES]
-    # ``running`` can never be relocated regardless of the caller's list.
-    statuses = [s for s in statuses if s not in NEVER_MOVE_STATUSES]
-    if not statuses:
-        statuses = list(DEFAULT_STATUSES)
+    # Never silently broaden a protected-only filter to every pending item.
+    allowed = {'pending', 'retrying', 'failed', 'blocked'}
+    if scope.include_terminal:
+        allowed.update(TERMINAL_STATUSES)  # historical dry-run only
+    dropped.extend(s for s in statuses if s not in allowed)
+    statuses = [s for s in statuses if s in allowed]
     return statuses, dropped
 
 
@@ -252,6 +254,8 @@ def _fetch_selected_rows(
     workspace_id: str | None,
 ) -> tuple[list[sqlite3.Row], list[str]]:
     statuses, dropped = _effective_statuses(scope)
+    if not statuses:
+        return [], dropped
     clauses = ["t.schedule_at IS NOT NULL", "t.schedule_at != ''"]
     params: list = []
     placeholders = ",".join("?" * len(statuses))
@@ -495,24 +499,17 @@ def apply_shift(
         )
         applied = 0
         write_skipped: list[dict] = []
+        from myUtils import jobs
         conn = sqlite3.connect(str(db_path), timeout=30)
         try:
             with conn:
                 for change in plan.changes:
-                    cursor = conn.execute(
-                        """
-                        UPDATE publish_job_targets
-                        SET schedule_at = ?
-                        WHERE id = ? AND status = ?
-                        """,
-                        (change.new, change.target_id, change.status),
-                    )
-                    if cursor.rowcount == 1:
+                    if jobs.apply_planned_shift(conn, change):
                         applied += 1
                     else:
                         write_skipped.append({
                             "targetId": change.target_id,
-                            "reason": "status changed after planning; left untouched",
+                            "reason": "target changed, terminal or has submission evidence; left untouched",
                         })
         finally:
             conn.close()

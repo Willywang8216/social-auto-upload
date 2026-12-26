@@ -50,7 +50,7 @@ class MediaPipelineTests(unittest.TestCase):
             "/tmp/output.wav",
             runner=fake_runner,
         )
-        self.assertEqual(output, Path("/tmp/output.wav"))
+        self.assertEqual(output, Path('/tmp/output.wav').resolve())
         self.assertEqual(recorded[0][:4], ["ffmpeg", "-y", "-i", str(Path("/tmp/source.mp4").resolve())])
         self.assertIn("-vn", recorded[0])
         self.assertIn("16000", recorded[0])
@@ -76,7 +76,7 @@ class MediaPipelineTests(unittest.TestCase):
             seed=11,
             runner=fake_runner,
         )
-        self.assertEqual(plan.output_path, Path("/tmp/watermarked.mp4"))
+        self.assertEqual(plan.output_path, Path('/tmp/watermarked.mp4').resolve())
         self.assertTrue(plan.timeline)
         self.assertEqual(recorded[0][0], media_pipeline.FFPROBE_COMMAND)
         self.assertEqual(recorded[1][0], media_pipeline.FFMPEG_COMMAND)

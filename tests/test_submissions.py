@@ -12,6 +12,7 @@ import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from dataclasses import asdict
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
@@ -69,7 +70,7 @@ def setup(tmp_path, monkeypatch, schema_db):
         profile_ids=[first.id, second.id], selected_account_ids=[a1.id, a2.id],
         media_file_paths=["walk_sfw.mp4"], brief="Keep the original language and voice.",
         options={"useLlm": True, "watermarkDisabled": True},
-        schedule={"publishNow": False, "startAt": "2030-03-04T08:00:00+08:00"},
+        schedule={"publishNow": False, "startAt": (datetime.now(timezone.utc) + timedelta(days=3)).isoformat()},
         account_drafts={a1.id: {"message": "今天走到河邊，剛好看到夕陽。"}},
         tiktok_post_settings={a2.id: {"privacyLevel": "SELF_ONLY"}}, db_path=db_path,
     )
@@ -435,3 +436,38 @@ def test_migration_upgrade_downgrade_and_uniqueness(tmp_path, schema_db):
     command.upgrade(cfg, "head")
     with closing(sqlite3.connect(path)) as conn:
         assert conn.execute("SELECT COUNT(*) FROM publish_submissions").fetchone()[0] == 0
+
+
+@pytest.mark.parametrize('schedule', [{}, {'publishNow': False}, {'startAt': 'invalid'},
+                                     {'publishNow': 'false'}, {'startAt': '2000-01-01T00:00:00Z'},
+                                     {'publishNow': True, 'startAt': '2035-01-01T00:00:00Z'}])
+def test_invalid_schedule_has_no_side_effects(setup, schedule):
+    before = _counts(setup.db)
+    with pytest.raises(ValueError):
+        submissions.submit_publish(**(setup.request | {'schedule': schedule}))
+    assert _counts(setup.db) == before
+
+
+def test_horizon_and_replay(setup, monkeypatch):
+    monkeypatch.setenv('SAU_PUBLISH_HORIZON_DAYS', '90')
+    now = datetime(2026, 6, 1)
+    submissions._validate_schedule({'startAt': '2026-08-30T08:00:00+08:00'}, now=now)
+    with pytest.raises(ValueError, match='horizon'):
+        submissions._validate_schedule({'startAt': '2026-08-31T08:00:00+08:00'}, now=now)
+    original = submissions.submit_publish(**setup.request)
+    monkeypatch.setenv('SAU_PUBLISH_HORIZON_DAYS', '1')
+    assert submissions.submit_publish(**setup.request) == original
+    with pytest.raises(ValueError, match='horizon'):
+        submissions.submit_publish(**setup.request, submission_id='different')
+
+
+def test_empty_or_disconnected_selection_is_never_sent(setup):
+    before = _counts(setup.db)
+    with pytest.raises(ValueError, match='empty selection'):
+        submissions.submit_publish(**(setup.request | {'selected_account_ids': []}))
+    with closing(sqlite3.connect(setup.db)) as conn, conn:
+        conn.execute('UPDATE accounts SET config_json=? WHERE id=?',
+                     (json.dumps({'_needsReconnect': True}), setup.a1.id))
+    with pytest.raises(ValueError, match='reconnect'):
+        submissions.submit_publish(**setup.request)
+    assert _counts(setup.db) == before

@@ -8,10 +8,11 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import sqlite3
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass
-from datetime import datetime
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from myUtils import campaign_media_prep, content_rating
@@ -102,12 +103,37 @@ def _workspace(value: str | None) -> str | None:
     return value.strip()
 
 
+def _validate_schedule(schedule, *, now=None):
+    """Check only new requests: replays must keep their original receipts."""
+    if schedule is None:
+        return
+    if type(schedule.get('publishNow', False)) is not bool:
+        raise ValueError('publishNow must be a boolean')
+    if schedule.get('publishNow'):
+        if schedule.get('startAt') or schedule.get('scheduledAt'):
+            raise ValueError('Choose immediate or scheduled publication, not both')
+        return
+    if schedule.get('startAt') and schedule.get('scheduledAt'):
+        raise ValueError('Choose one schedule time')
+    when = publish_orchestrator._resolve_base_time(schedule)
+    now = now or datetime.now(timezone.utc).replace(tzinfo=None)
+    if when is None or when <= now:
+        raise ValueError('Scheduled publication requires a valid future time')
+    horizon = int(os.environ.get('SAU_PUBLISH_HORIZON_DAYS') or 90)
+    if not 1 <= horizon <= 3650 or when - now > timedelta(days=horizon):
+        raise ValueError(f'Scheduled publication exceeds the configured horizon ({horizon} days)')
+
+
 def _normalize_request(*, profile_ids, selected_account_ids, media_file_paths,
                        brief, options, schedule, account_drafts,
                        tiktok_post_settings, source, workspace_id) -> dict:
     profiles = _ids(profile_ids, "profile_ids")
     if not profiles:
         raise ValueError("At least one profile must be selected")
+    if selected_account_ids is not None and not selected_account_ids:
+        raise ValueError('Select at least one account; an empty selection is not all accounts')
+    if schedule is not None and not schedule:
+        raise ValueError('An explicit schedule requires a time or publishNow')
     if not isinstance(media_file_paths, (list, tuple)) or not media_file_paths:
         raise ValueError("At least one media file is required")
     if brief is not None and not isinstance(brief, str):
@@ -292,6 +318,12 @@ def _campaign_plans(conn, request: dict, rating: str, roles: list[str]):
                 raise ValueError(f"Account not found in this workspace: id={row['id']}")
             if row["platform"] not in profile_registry.SUPPORTED_PLATFORMS:
                 raise ValueError(f"Unsupported platform: {row['platform']!r}")
+            config = json.loads(row['config_json'] or '{}')
+            if not isinstance(config, dict) or config.get('_needsReconnect') in (True, 1, 'true', '1'):
+                if selected:
+                    raise ValueError(f"Account {row['id']} needs reconnect before publishing")
+                skipped.append({'profileId': profile.id, 'accountId': row['id'], 'reason': 'needs_reconnect'})
+                continue
             accounts.append(profile_registry._row_to_account(row))
         if not accounts:
             skipped.append({"profileId": profile.id, "reason": "no_enabled_accounts"})
@@ -381,6 +413,7 @@ def submit_publish(
         saved = _saved_result(conn, scope, submission_id, request_hash)
         if saved is not None:
             return saved
+        _validate_schedule(request['schedule'])
         # Filesystem inspection happens before taking the writer lock. Known
         # remote files require no stat, download, ffprobe, or provider request.
         files = [_inspect_file(conn, path, workspace_id) for path in paths]

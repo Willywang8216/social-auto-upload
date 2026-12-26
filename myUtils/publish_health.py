@@ -16,7 +16,7 @@ from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from myUtils import jobs
+from myUtils import jobs, supply
 from myUtils.secret_redaction import redact_text
 
 _STATES = ("succeeded", "failed", "pending", "running", "retrying", "cancelled",
@@ -63,6 +63,12 @@ def _rate(succeeded: int, failed: int) -> float:
     return round(succeeded / (succeeded + failed), 3) if succeeded + failed else 0.0
 
 
+def _delivery_rate(delivered: int, succeeded: int, failed: int, cancelled: int) -> float | None:
+    """Confirmed deliveries / all terminal targets; no outcomes is not a rate."""
+    terminal = succeeded + failed + cancelled
+    return round(delivered / terminal, 3) if terminal else None
+
+
 @dataclass(slots=True)
 class PlatformHealth:
     platform: str
@@ -97,6 +103,7 @@ class PlatformHealth:
             "unknown": self.unknown, "total": self.total,
             "successRate": round(self.success_rate, 3),
             "lifetimeSuccessRate": round(self.success_rate, 3),
+            "deliveryRate": _delivery_rate(self.delivered, self.succeeded, self.failed, self.cancelled),
             "delivered": self.delivered, "legacySucceeded": self.legacy_succeeded,
             "acceptedPending": self.accepted_pending,
             "recent": self.recent, "queue": self.queue,
@@ -149,6 +156,7 @@ class HealthSnapshot:
     action_targets: list[dict] = field(default_factory=list)
     account_config_issues: list[dict] = field(default_factory=list)
     readiness: dict = field(default_factory=dict)
+    supply: dict = field(default_factory=dict)
 
     def to_dict(self) -> dict:
         return {
@@ -161,6 +169,7 @@ class HealthSnapshot:
             "workerHealth": self.worker_health, "actionTargets": self.action_targets,
             "accountConfigIssues": self.account_config_issues,
             "readiness": self.readiness,
+            "supply": self.supply,
             "detailLimit": _DETAIL_LIMIT, "statisticsScope": "lifetime",
         }
 
@@ -175,12 +184,25 @@ WITH targets AS (
            t.next_attempt_at, t.started_at, t.finished_at, t.last_error,
            t.error_category, t.delivery_state, t.lease_expires_at,
            j.platform, j.status AS parent_status, j.created_at,
+           j.workspace_id AS job_workspace, a.id AS account_id, a.profile_id AS account_profile,
+           a.enabled AS account_enabled, a.platform AS account_platform,
+           t.file_ref, c.id AS campaign_id, t.checkpoint_json,
+           CASE WHEN json_valid(t.checkpoint_json) THEN
+               COALESCE(json_extract(t.checkpoint_json, '$.provider_receipt.id'),
+                        json_extract(t.checkpoint_json, '$._delivery.provider_receipt.id'), '') <> '' AND
+               COALESCE(json_extract(t.checkpoint_json, '$.provider_receipt.status'),
+                        json_extract(t.checkpoint_json, '$._delivery.provider_receipt.status'), '')
+                   NOT IN ('failed', 'delivered', 'cancelled')
+           ELSE 0 END AS has_receipt,
            a.nickname, a.account_name, c.status AS campaign_status,
            CASE WHEN json_valid(COALESCE(t.checkpoint_json, '{}')) THEN
-                CASE WHEN json_type(COALESCE(t.checkpoint_json, '{}'), '$.readiness') IS NOT NULL
-                     THEN json_extract(t.checkpoint_json, '$.readiness')
-                     ELSE CASE WHEN json_valid(j.payload_json) THEN json_extract(j.payload_json, '$.publishReadiness') END END
-                ELSE NULL END AS readiness_json,
+               CASE WHEN json_type(COALESCE(t.checkpoint_json, '{}')) <> 'object' THEN NULL
+                    WHEN json_type(t.checkpoint_json, '$.readiness') = 'object'
+                        THEN json_extract(t.checkpoint_json, '$.readiness')
+                    WHEN json_type(t.checkpoint_json, '$.readiness') IS NULL AND json_valid(j.payload_json)
+                        THEN CASE WHEN json_type(j.payload_json, '$.publishReadiness') = 'object'
+                                  THEN json_extract(j.payload_json, '$.publishReadiness') END END
+           END AS readiness_json,
            (t.lease_token IS NOT NULL AND t.lease_token != '') AS has_lease,
            (t.lease_owner IS NOT NULL AND t.lease_owner != '') AS has_owner,
            (t.lease_owner IS NOT NULL AND t.lease_owner != '' AND
@@ -190,6 +212,7 @@ WITH targets AS (
     FROM publish_job_targets t JOIN publish_jobs j ON j.id = t.job_id
     LEFT JOIN accounts a ON a.id = CAST(substr(t.account_ref, 9) AS INTEGER)
          AND t.account_ref = ('account:' || a.id)
+         AND a.workspace_id IS j.workspace_id
          AND (:workspace IS NULL OR a.workspace_id = :workspace)
     LEFT JOIN campaign_posts cp ON cp.id = CAST(substr(t.file_ref, 15) AS INTEGER)
          AND t.file_ref = ('campaign_post:' || cp.id)
@@ -206,14 +229,22 @@ WITH targets AS (
     FROM targets
 ), timing AS (
     SELECT *,
-        status IN ('pending', 'retrying') AS submission,
+        (status IN ('pending', 'retrying') AND NOT has_receipt AND
+            COALESCE(campaign_status, '') NOT IN ('cancelled', 'failed') AND
+            COALESCE(delivery_state, '') IN ('', 'failed')) AS submission,
         parent_status IN ('pending', 'running', 'awaiting_delivery') AS parent_ready,
         (campaign_status IS NULL OR campaign_status NOT IN ('preparing', 'needs_review', 'draft')) AS campaign_dispatchable,
         COALESCE((readiness_phase = 'ready' AND
-            julianday(verified_at) BETWEEN julianday(:now) - 900.0/86400 AND julianday(:now) AND
-            typeof(artifact_fingerprint) = 'text' AND length(artifact_fingerprint) >= 16 AND
-            typeof(destination_fingerprint) = 'text' AND length(destination_fingerprint) >= 16 AND
-            typeof(effective_provider) = 'text' AND length(effective_provider) > 0), 0) AS media_ready,
+            typeof(verified_at) = 'text' AND verified_at GLOB '????-??-??[ T]*' AND
+            julianday(verified_at) > julianday(:now, '-15 minutes') AND julianday(verified_at) <= julianday(:now) AND
+            json_type(readiness_json, '$.artifactFingerprint') = 'text' AND length(trim(artifact_fingerprint)) >= 16 AND
+            json_type(readiness_json, '$.destinationFingerprint') = 'text' AND length(trim(destination_fingerprint)) >= 16 AND
+            json_type(readiness_json, '$.provider') = 'text' AND length(trim(effective_provider)) > 0 AND
+            COALESCE(json_type(readiness_json, '$.ready'), 'true') = 'true' AND
+            COALESCE(json_type(readiness_json, '$.evidenceFresh'), 'true') = 'true' AND
+            (json_type(readiness_json, '$.expiresAt') IS NULL OR
+                (json_extract(readiness_json, '$.expiresAt') GLOB '????-??-??[ T]*' AND
+                 julianday(json_extract(readiness_json, '$.expiresAt')) > julianday(:now)))), 0) AS media_ready,
         (schedule_at IS NULL OR schedule_at = '' OR julianday(schedule_at) <= julianday(:now)) AS schedule_due,
         (next_attempt_at IS NULL OR julianday(next_attempt_at) <= julianday(:now)) AS retry_due,
         MAX(COALESCE(julianday(created_at), 0), COALESCE(julianday(schedule_at), 0),
@@ -242,7 +273,8 @@ WITH targets AS (
             (submission AND schedule_at IS NOT NULL AND schedule_at != '' AND julianday(schedule_at) IS NULL))) AS invalid_schedule,
         (COALESCE(expired, 0) OR COALESCE(orphaned, 0) OR legacy_stale) AS stale_running,
         (status = 'awaiting_delivery' OR
-            (status NOT IN ('succeeded', 'failed', 'cancelled') AND delivery_state = 'awaiting_delivery')) AS accepted_pending,
+            (status NOT IN ('succeeded', 'failed', 'cancelled') AND
+             (delivery_state = 'awaiting_delivery' OR (has_receipt AND COALESCE(delivery_state, '') = '')))) AS accepted_pending,
         (status = 'succeeded' AND delivery_state = 'delivered') AS delivered,
         (status = 'succeeded' AND (delivery_state IS NULL OR delivery_state = '')) AS legacy_succeeded,
         (julianday(finished_at) >= julianday(:since) AND julianday(finished_at) <= julianday(:now)) AS recent
@@ -267,6 +299,7 @@ _METRICS = {
     "action_required": "status IN ('blocked', 'needs_review') OR invalid_schedule OR stale_running",
     "recent_succeeded": "recent AND status = 'succeeded'",
     "recent_failed": "recent AND status = 'failed'", "recent_delivered": "recent AND delivered",
+    "recent_cancelled": "recent AND status = 'cancelled'",
     "recent_legacy_succeeded": "recent AND legacy_succeeded",
 }
 
@@ -316,9 +349,11 @@ def _queue(row, now) -> dict:
 
 def _recent(row, params, hours) -> dict:
     succeeded, failed = int(row.get("recent_succeeded") or 0), int(row.get("recent_failed") or 0)
+    cancelled, delivered = int(row.get('recent_cancelled') or 0), int(row.get('recent_delivered') or 0)
     return {"windowHours": hours, "since": params["since"], "until": params["now"],
             "succeeded": succeeded, "failed": failed, "successRate": _rate(succeeded, failed),
-            "delivered": int(row.get("recent_delivered") or 0),
+            "cancelled": cancelled, "delivered": delivered,
+            "deliveryRate": _delivery_rate(delivered, succeeded, failed, cancelled),
             "legacySucceeded": int(row.get("recent_legacy_succeeded") or 0)}
 
 
@@ -380,22 +415,35 @@ def _action_targets(conn, params) -> list[dict]:
 
 def _account_health(conn, workspace_id):
     reconnect, issues = [], []
-    for row in conn.execute(
-        "SELECT id, platform, nickname, account_name, config_json FROM accounts "
-        "WHERE (:workspace IS NULL OR workspace_id = :workspace) ORDER BY id", {"workspace": workspace_id},
-    ):
+    # Read only the reconnect flag, never the full configuration or credentials.
+    for row in conn.execute("""
+        SELECT id, profile_id, platform, nickname, account_name,
+               CASE WHEN NOT json_valid(config_json) THEN 'invalid'
+                    WHEN json_type(config_json) <> 'object' THEN 'invalid'
+                    WHEN json_extract(config_json, '$._needsReconnect') IN (1, 'true', '1') THEN 'reconnect'
+               END AS issue
+        FROM accounts WHERE enabled=1 AND (:workspace IS NULL OR workspace_id = :workspace) ORDER BY id
+    """, {"workspace": workspace_id}):
         summary = {"id": int(row["id"]), "platform": safe_text(row["platform"], 80),
                    "nickname": safe_text(row["nickname"], 80), "accountName": safe_text(row["account_name"], 80)}
-        try:
-            config = json.loads(row["config_json"] or "{}")
-            if not isinstance(config, dict):
-                raise ValueError("expected object")
-        except (ValueError, TypeError, RecursionError):
+        if row['issue'] == 'invalid':
             issues.append({**summary, "reason": "invalid_account_config"})
-            continue
-        if config.get("_needsReconnect") in (True, 1, "true", "1"):
-            reconnect.append(summary)
+        elif row['issue'] == 'reconnect':
+            profile_id = row['profile_id'] if type(row['profile_id']) is int else None
+            reconnect.append({**summary, 'profileId': profile_id})
     return reconnect, issues
+
+
+def supply_inventory(conn: sqlite3.Connection, now: datetime) -> dict:
+    """Standalone monitor check using the exact same snapshot projection."""
+    stamp = now.isoformat()
+    params = dict(now=stamp, since=stamp, stale_cutoff=stamp, worker_cutoff=stamp, workspace=None)
+    cursor = conn.cursor()
+    cursor.row_factory = sqlite3.Row
+    try:
+        return supply.counts(cursor, _TARGET_CTE, params, *_account_health(cursor, None))[1]
+    finally:
+        cursor.close()
 
 
 def _readiness_snapshot(conn, params):
@@ -419,17 +467,21 @@ def _readiness_snapshot(conn, params):
             stage = json.loads(row['readiness_json'] or '{}')
             if not isinstance(stage, dict):
                 stage = {}
-        except (ValueError, TypeError):
+        except (ValueError, TypeError, RecursionError):
             stage = {}
         phase = row['readiness_phase']
         if phase not in ('waiting_media', 'waiting_dependency', 'waiting_capacity', 'blocked_intent'):
             phase = 'ready' if row['media_ready'] else 'configured_unverified'
+        reason = safe_text(stage.get('reasonCode'), 80)
+        if not row['media_ready'] and reason == 'ready':
+            reason = 'readiness_unverified'
         details.append({
             'targetId': int(row['id']), 'jobId': int(row['job_id']),
             'accountRef': _account_ref(row['account_ref']), 'platform': safe_text(row['platform'], 80),
             'provider': safe_text(row['effective_provider'], 40) or 'unverified', 'phase': phase,
             'evidenceFresh': bool(row['media_ready']), 'verifiedAt': _stamp(row['verified_at']),
-            'reasonCode': safe_text(stage.get('reasonCode'), 80) or ('readiness_unverified' if not row['media_ready'] else 'ready'),
+            'expiresAt': _stamp(stage.get('expiresAt')),
+            'reasonCode': reason or ('readiness_unverified' if not row['media_ready'] else 'ready'),
             'reason': safe_text(stage.get('reason'), 160),
             'nextAttemptAt': _stamp(stage.get('nextAttemptAt')) or _stamp(row['next_attempt_at']),
             'nextSlot': _stamp(row['schedule_at']),
@@ -508,6 +560,7 @@ def publish_health_snapshot(
         snapshot.totals.update(total=total["total"], unknown=total["total"] - sum(total[s] for s in _STATES),
                                overallSuccessRate=_rate(total["succeeded"], total["failed"]),
                                lifetimeSuccessRate=_rate(total["succeeded"], total["failed"]),
+                               deliveryRate=_delivery_rate(total['delivered'], total['succeeded'], total['failed'], total['cancelled']),
                                delivered=total["delivered"], legacySucceeded=total["legacy_succeeded"],
                                acceptedPending=total["accepted_pending"])
         snapshot.queue, snapshot.recent = _queue(total, now), _recent(total, params, failure_window_hours)
@@ -518,7 +571,13 @@ def publish_health_snapshot(
         reconnect, issues = _account_health(conn, workspace_id)
         snapshot.accounts_needing_reconnect, snapshot.account_config_issues = reconnect[:_DETAIL_LIMIT], issues[:_DETAIL_LIMIT]
         snapshot.totals.update(accountsNeedingReconnect=len(reconnect), accountConfigIssues=len(issues))
+        windows, inventory = supply.counts(conn, _TARGET_CTE, params, reconnect, issues)
+        snapshot.queue.update(inventory)
+        history, cancellations = supply.history(conn, params)
+        snapshot.totals['cancellations'] = cancellations
+        snapshot.supply = {'asOf': snapshot.timestamp + 'Z', 'windows': windows, 'history': history}
     finally:
         conn.close()
+    snapshot.supply['operations'] = supply.operations(now)
     snapshot.worker_health = {**_worker_snapshot(path, worker_max_age_seconds), "scope": "deployment"}
     return snapshot

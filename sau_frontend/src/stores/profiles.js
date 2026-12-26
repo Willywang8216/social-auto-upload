@@ -21,8 +21,10 @@ export const useProfilesStore = defineStore('profiles', () => {
     return profiles.value
   }
 
-  async function fetchAccountsForProfile(profileId, params = {}) {
+  async function fetchAccountsForProfile(profileId, params = {}, { cache = true } = {}) {
     const response = await profilesApi.listAccounts(profileId, params)
+    // Publish Center owns its filtered results and discards superseded reads.
+    if (!cache) return response?.data
     accountsByProfile[profileId] = response?.data || []
     return accountsByProfile[profileId]
   }

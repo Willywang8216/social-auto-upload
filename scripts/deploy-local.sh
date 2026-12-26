@@ -94,6 +94,14 @@ BUILD_SCRATCH="" RELEASE_DIR="" OLD_WEB="" OLD_WORKER=""
 LEGACY=0 TOUCHED=0 PAUSE_OWNED=0
 log() { printf '[release] %s\n' "$*" | tee -a "$DETAIL_LOG"; }
 fail() { log "$*"; exit 1; }
+progress() {
+  if [[ "${SAU_WATCH_PROGRESS:-}" == 1 ]]; then
+    "$PYTHON" "$SOURCE/scripts/ops_watchdog.py" "$RUNTIME" beat ci "$1" "$REVISION" || log 'heartbeat unavailable'
+  fi
+}
+build_preflight() {
+  "$PYTHON" "$SOURCE/scripts/ops_watchdog.py" "$RUNTIME" preflight >>"$DETAIL_LOG" 2>&1 || fail 'Insufficient or unknown build reserve.'
+}
 running() { [[ "$(docker inspect -f '{{.State.Running}}' "$1")" == true ]]; }
 stop_gracefully() {
   local name="$1" deadline=$((SECONDS + STOP_WAIT))
@@ -183,12 +191,16 @@ trap 'exit 143' TERM
 # receipts and an image-ID receipt for the same clean commit and lockfiles.
 if ! bash "$SOURCE/scripts/release-gates.sh" verify --receipts "$RECEIPTS" >>"$DETAIL_LOG" 2>&1; then
   (( NO_BUILD == 0 )) || fail 'No matching passing gate receipts; --no-build cannot bypass tests.'
+  build_preflight
+  progress local_gates
   log "Testing clean candidate $REVISION (details: $DETAIL_LOG)"
   bash "$SOURCE/scripts/release-gates.sh" all --receipts "$RECEIPTS" >>"$DETAIL_LOG" 2>&1
 fi
 IMAGE_ID="$(docker image inspect -f '{{.Id}}' "$IMAGE" 2>/dev/null || true)"
 if [[ -z "$IMAGE_ID" ]] || ! "$PYTHON" "$CHECKS" verify --revision "$REVISION" --receipts "$RECEIPTS" --image-id "$IMAGE_ID" >>"$DETAIL_LOG" 2>&1; then
   (( NO_BUILD == 0 )) || fail 'Image has no matching gate/build receipt.'
+  build_preflight
+  progress building
   BUILD_SCRATCH="$(mktemp -d "${TMPDIR:-/tmp}/sau-release-build.XXXXXX")"
   git -C "$SOURCE" worktree add --detach --quiet "$BUILD_SCRATCH/source" "$REVISION"
   log "Building $IMAGE from source-only checkout"
@@ -210,6 +222,7 @@ if [[ -z "$IMAGE_ID" ]] || ! "$PYTHON" "$CHECKS" verify --revision "$REVISION" -
 fi
 [[ "$(docker image inspect -f '{{index .Config.Labels "org.opencontainers.image.revision"}}' "$IMAGE_ID")" == "$REVISION" ]] || fail 'Image revision label mismatch.'
 if (( BUILD_ONLY == 1 )); then log "Gated image ready: $IMAGE_ID (no services touched)"; exit 0; fi
+progress verifying
 [[ -f "$DB" && ! -L "$DB" ]] || fail 'Existing SQLite database required; initialization is an explicit separate action.'
 [[ -f "$RUNTIME/.env" ]] || fail 'Runtime .env is missing; no default credentials/config will be guessed.'
 PROJECT="$(docker inspect -f '{{index .Config.Labels "com.docker.compose.project"}}' "$WEB")"
@@ -469,6 +482,7 @@ PY
     (set -o noclobber; printf '%s\n' "$REVISION" >"$PAUSE")
     PAUSE_OWNED=1
   fi
+  progress drain
   log 'Claims paused; waiting for targets, leased preps and worker heartbeat to drain.'
   wait_drained || fail 'Drain failed/timed out; no forced restart or migration is allowed.'
   if [[ -n "$OLD_WORKER" ]]; then stop_gracefully "$WORKER" || fail 'Worker has not exited gracefully; aborting.'; fi
@@ -476,6 +490,7 @@ PY
   # approved idle/outage window, then recheck; it is NEVER restarted on rollback.
   stop_gracefully "$WEB" || fail 'Web has not exited gracefully; aborting.'
   activity_check || fail 'Activity remained/appeared while stopping; preserve DB for reconciliation.'
+  progress snapshot
   log 'Taking online SQLite snapshot and verifying an isolated restore.'
   "$PYTHON" "$BACKUP" snapshot "$DB" "$RELEASE_DIR/database.db" >>"$DETAIL_LOG" 2>&1
   "$PYTHON" "$BACKUP" verify "$RELEASE_DIR/database.db" --restore-check >>"$DETAIL_LOG" 2>&1
@@ -484,6 +499,7 @@ PY
     || fail 'Recovery bundle could not be sealed; migration and activation are refused.'
   COMPOSE=(docker compose --project-directory "$RUNTIME" -p "$PROJECT" -f "$RELEASE_DIR/candidate.compose.json")
   TOUCHED=1
+  progress migration
   log 'Migrating explicitly in candidate image with both writers stopped and claims paused.'
   # Compose 2.29 supports pull_policy but not `run --pull`. The validated frozen
   # pair uses exact, locally verified image IDs and pull_policy: never instead.
@@ -516,6 +532,7 @@ fi
 [[ -f "$PAUSE" && ! -L "$PAUSE" && "$(cat "$PAUSE")" == "$REVISION" ]] || fail 'Pause ownership changed; refusing activation.'
 ACTIVE_SINCE="$(date -u +%FT%T.%6NZ)"
 rm "$PAUSE"
+progress activation
 log 'Claims released; requiring a new non-draining heartbeat and normal /readyz.'
 wait_ready active "$ACTIVE_SINCE" || fail 'Activation health failed; re-pausing and attempting image-only rollback.'
 # A single successful revision marker for both manual and watcher paths.

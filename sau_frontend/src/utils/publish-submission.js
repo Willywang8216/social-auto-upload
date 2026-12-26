@@ -94,9 +94,12 @@ export function lastSubmission() {
 
 export function createPublishSubmitter(send) {
   const inFlight = new Map()
-  return async (payload) => {
+  return async (payload, assertCurrent) => {
     const keyed = await withSubmissionId(payload)
     if (inFlight.has(keyed.submissionId)) return inFlight.get(keyed.submissionId)
+    // Key generation awaited crypto. Recheck approval synchronously before
+    // replacing a previous receipt or marking any new request uncertain.
+    assertCurrent?.()
     const pending = (async () => {
       rememberSubmission({ submissionId: keyed.submissionId, status: 'uncertain' })
       try {

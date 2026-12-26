@@ -481,6 +481,16 @@ class PublishCenterSubmitTests(unittest.TestCase):
         self.assertIn("media file", resp.get_json()["msg"])
         self.assertEqual(self._snapshot(), before)
 
+    def test_empty_explicit_choices_never_expand_to_publish_now_or_all_accounts(self):
+        profile, account = self._create_profile_and_account()
+        before = self._snapshot()
+        for extra in ({'schedule': {}}, {'selectedAccountIds': []}, {'schedule': {'publishNow': False}}):
+            with self.subTest(extra=extra):
+                result = self._submit(profile, account, ['sfw_example.mp4'], **extra)
+                self.assertEqual(result.status_code, 400, result.get_json())
+                self.assertEqual(self._snapshot(), before)
+        self.drain.assert_not_called()
+
     def test_submit_creates_jobs_for_valid_request(self):
         profile, account = self._create_profile_and_account()
         resp = self._submit(profile, account, ["test-video.mp4"], brief="Test post")

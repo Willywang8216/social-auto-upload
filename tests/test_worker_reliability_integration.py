@@ -184,6 +184,10 @@ def test_prospective_raw_prepares_every_part_atomically_and_never_marks_success(
     all_targets = rows(fixture["path"], "publish_job_targets")
     assert len(all_targets) == fixture["parts"]
     assert all(t["status"] == "pending" for t in all_targets)
+    for part in all_targets:
+        proof = json.loads(part['checkpoint_json'])['readiness']
+        assert proof['verifiedAt'] and proof['expiresAt'] and proof['provider'] == 'direct'
+        assert len(proof['artifactFingerprint']) == len(proof['destinationFingerprint']) == 64
     assert fixture["encodes"] == 1
     assert all_targets[0]["attempts"] == current.attempts == 1
     assert all_targets[0]["lease_token"] is None
@@ -324,6 +328,22 @@ def test_bounded_warming_does_not_expand_legacy_pending_scope(fixture):
     execute_sql(fixture["path"], "UPDATE publish_job_targets SET checkpoint_json='{}' WHERE id=?", (target.id,))
     assert not jobs.has_claimable_targets(db_path=fixture["path"], prepare_ahead_seconds=1800)
     assert jobs.claim_next_targets(db_path=fixture["path"], owner="fixture", prepare_ahead_seconds=1800) == []
+
+
+def test_cancel_while_preparing_never_reaches_provider(fixture, monkeypatch):
+    fixture['needs_prepare'] = False
+    job, target = enqueue(fixture)
+    current = claim(fixture)
+    provider = Mock(side_effect=AssertionError('cancelled job reached a provider'))
+    runner = instance(fixture, provider)
+
+    async def interrupted(*args, **kwargs):
+        jobs.cancel_job(job.id, db_path=fixture['path'])
+
+    monkeypatch.setattr(runner, '_prepare_before_dispatch', interrupted)
+    asyncio.run(runner._run_target_inline(current))
+    provider.assert_not_called()
+    assert jobs.get_target(target.id, db_path=fixture['path']).status == 'cancelled'
 
 
 def test_already_ready_generation_uses_final_validation_without_encoding(fixture, monkeypatch):

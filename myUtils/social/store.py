@@ -16,6 +16,7 @@ from __future__ import annotations
 import hashlib
 import os
 import sqlite3
+from contextlib import contextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any
@@ -178,6 +179,18 @@ def connect(database: str | os.PathLike[str] | None = None) -> sqlite3.Connectio
     return conn
 
 
+@contextmanager
+def transaction(conn):
+    """Own a short write unit. Never hold it across a provider call."""
+    conn.execute('BEGIN IMMEDIATE')
+    try:
+        yield
+        conn.commit()
+    except BaseException:
+        conn.rollback()
+        raise
+
+
 def ensure_schema(conn: sqlite3.Connection) -> None:
     conn.executescript(SCHEMA_SQL)
     conn.commit()
@@ -198,7 +211,7 @@ def upsert_thread(
     last_inbound_at: str | None = None,
 ) -> int:
     ts = now_iso()
-    conn.execute(
+    cursor = conn.execute(
         """
         INSERT INTO social_threads (
             profile_id, account_id, platform, remote_thread_id, contact_id,
@@ -209,6 +222,9 @@ def upsert_thread(
             contact_name = COALESCE(excluded.contact_name, social_threads.contact_name),
             last_inbound_at = COALESCE(excluded.last_inbound_at, social_threads.last_inbound_at),
             updated_at = excluded.updated_at
+        WHERE excluded.profile_id = social_threads.profile_id AND excluded.platform = social_threads.platform
+          AND (excluded.contact_id IS NULL OR social_threads.contact_id IS NULL
+               OR excluded.contact_id = social_threads.contact_id)
         """,
         (
             int(profile_id),
@@ -222,6 +238,9 @@ def upsert_thread(
             ts,
         ),
     )
+    if cursor.rowcount != 1:
+        conn.rollback()
+        raise ValueError('thread recipient or profile changed')
     conn.commit()
     row = conn.execute(
         "SELECT id FROM social_threads WHERE account_id = ? AND remote_thread_id = ?",
@@ -245,8 +264,10 @@ def record_message(
     kind: str,
     body: str,
     remote_id: str | None = None,
+    now: datetime | None = None,
+    commit: bool = True,
 ) -> int:
-    ts = now_iso()
+    ts = now_iso(now)
     cursor = conn.execute(
         """
         INSERT INTO social_messages (thread_id, direction, kind, remote_id, body, body_sha256, created_at)
@@ -259,7 +280,8 @@ def record_message(
         f"UPDATE social_threads SET {column} = ?, updated_at = ? WHERE id = ?",  # noqa: S608 - fixed column
         (ts, ts, int(thread_id)),
     )
-    conn.commit()
+    if commit:
+        conn.commit()
     return int(cursor.lastrowid or 0)
 
 
@@ -379,9 +401,13 @@ def create_draft(
             ),
         )
     except sqlite3.IntegrityError:
+        conn.rollback()
         existing = get_draft_by_key(conn, idempotency_key)
         if existing is None:  # pragma: no cover - unique violation without a row
             raise
+        if (existing['thread_id'], existing['kind'], existing['platform'], existing['body']) != (
+                int(thread_id), kind, platform, body):
+            raise ValueError('idempotency key already belongs to a different draft')
         return existing
     conn.commit()
     created = get_draft(conn, int(cursor.lastrowid or 0))
@@ -402,7 +428,7 @@ def get_draft_by_key(conn: sqlite3.Connection, idempotency_key: str) -> dict | N
     return dict(row) if row else None
 
 
-def approve_draft(conn: sqlite3.Connection, draft_id: int, approved_by: str) -> dict:
+def approve_draft(conn: sqlite3.Connection, draft_id: int, approved_by: str, *, now=None, commit=True) -> dict:
     draft = get_draft(conn, draft_id)
     if draft is None:
         raise LookupError(f"unknown draft {draft_id}")
@@ -413,12 +439,16 @@ def approve_draft(conn: sqlite3.Connection, draft_id: int, approved_by: str) -> 
     approver = str(approved_by or "").strip()
     if not approver:
         raise ValueError("approved_by is required")
-    ts = now_iso()
-    conn.execute(
-        "UPDATE social_drafts SET state = 'approved', approved_by = ?, approved_at = ?, updated_at = ? WHERE id = ?",
-        (approver, ts, ts, int(draft_id)),
-    )
-    conn.commit()
+    ts = now_iso(now)
+    changed = conn.execute(
+        "UPDATE social_drafts SET state='approved', approved_by=?, approved_at=?, updated_at=? "
+        "WHERE id=? AND state='draft' AND body_sha256=?",
+        (approver, ts, ts, int(draft_id), draft['body_sha256']),
+    ).rowcount
+    if commit:
+        conn.commit()
+    if changed != 1:
+        raise ValueError('draft changed; reload before approving')
     return get_draft(conn, draft_id) or draft
 
 
@@ -430,34 +460,17 @@ def claim_draft(
     draft_id: int,
     *,
     now: datetime | None = None,
-    stale_after_seconds: int = CLAIM_STALE_SECONDS,
+    commit: bool = True,
 ) -> bool:
-    """Take exclusive ownership of an approved draft for one send attempt.
-
-    Two gunicorn workers can receive the same "send" click. The capability, the
-    window and the allowance are all checked before this point, so the last
-    thing that must be atomic is the transition into flight: a conditional
-    UPDATE returns rowcount 1 for exactly one caller, and every other caller
-    sees 0 and must not touch the provider.
-
-    A claim older than ``stale_after_seconds`` can be taken over. A worker that
-    dies mid-send must not strand the draft in ``sending`` forever, and a text
-    reply or DM finishes in seconds, so ten minutes is evidence of a dead claim
-    rather than of a slow one.
-    """
-
-    moment = now or datetime.now(UTC)
-    stale_before = now_iso(moment - timedelta(seconds=max(0, int(stale_after_seconds))))
+    """Age alone cannot establish that a provider never received the request."""
     cursor = conn.execute(
-        """
-        UPDATE social_drafts SET state = 'sending', updated_at = ?
-         WHERE id = ?
-           AND (state = 'approved' OR (state = 'sending' AND updated_at < ?))
-        """,
-        (now_iso(moment), int(draft_id), stale_before),
+        "UPDATE social_drafts SET state='sending', updated_at=? WHERE id=? AND state='approved'",
+        (now_iso(now), int(draft_id)),
     )
-    conn.commit()
-    return int(cursor.rowcount or 0) == 1
+    if commit:
+        conn.commit()
+    return cursor.rowcount == 1
+
 
 def mark_draft(
     conn: sqlite3.Connection,
@@ -466,19 +479,19 @@ def mark_draft(
     *,
     code: str | None = None,
     detail: str | None = None,
+    now: datetime | None = None,
+    expected: str = 'sending',
 ) -> None:
-    ts = now_iso()
-    sent_at = ts if state == "sent" else None
-    conn.execute(
-        """
-        UPDATE social_drafts
-           SET state = ?, result_code = ?, result_detail = ?, updated_at = ?,
-               sent_at = COALESCE(?, sent_at)
-         WHERE id = ?
-        """,
-        (state, code, (detail or "")[:1000], ts, sent_at, int(draft_id)),
-    )
-    conn.commit()
+    if not conn.in_transaction:
+        raise RuntimeError('draft outcome requires a transaction')
+    ts = now_iso(now)
+    changed = conn.execute(
+        'UPDATE social_drafts SET state=?, result_code=?, result_detail=?, updated_at=?, '
+        'sent_at=COALESCE(?, sent_at) WHERE id=? AND state=?',
+        (state, code, (detail or '')[:1000], ts, ts if state == 'sent' else None, draft_id, expected),
+    ).rowcount
+    if changed != 1:
+        raise ValueError('draft is no longer owned by this send attempt')
 
 
 # --------------------------------------------------------------------------- accounting
@@ -494,15 +507,19 @@ def log_send(
     outcome: str,
     draft_id: int | None = None,
     code: str | None = None,
-) -> None:
-    conn.execute(
+    now: datetime | None = None,
+    commit: bool = True,
+) -> int:
+    cursor = conn.execute(
         """
         INSERT INTO social_send_log (draft_id, account_id, platform, kind, action, outcome, code, at)
         VALUES (?, ?, ?, ?, ?, ?, ?, ?)
         """,
-        (draft_id, int(account_id), str(platform), str(kind), str(action), str(outcome), code, now_iso()),
+        (draft_id, int(account_id), str(platform), str(kind), str(action), str(outcome), code, now_iso(now)),
     )
-    conn.commit()
+    if commit:
+        conn.commit()
+    return int(cursor.lastrowid)
 
 
 def sent_today(
@@ -512,7 +529,7 @@ def sent_today(
     row = conn.execute(
         """
         SELECT COUNT(*) AS n FROM social_send_log
-         WHERE account_id = ? AND kind = ? AND outcome = 'sent' AND substr(at, 1, 10) = ?
+         WHERE account_id = ? AND kind = ? AND outcome IN ('sent','sending','unknown') AND substr(at, 1, 10) = ?
         """,
         (int(account_id), str(kind), day),
     ).fetchone()
