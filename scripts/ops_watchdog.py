@@ -122,7 +122,8 @@ def recovery_alerts(directory, now):
 
 def disk(root):
     minimum = int(os.environ.get('SAU_BUILD_MIN_GIB', '15'))
-    if minimum <= 0:
+    temporary = int(os.environ.get('SAU_BUILD_TMP_MIN_GIB', '2'))
+    if minimum <= 0 or temporary <= 0:
         raise ValueError('invalid reserve')
     paths = {'runtime': root, 'tmp': Path(os.environ.get('TMPDIR') or '/tmp'),
              'docker': Path(os.environ.get('SAU_DOCKER_DATA') or '/var/lib/docker')}
@@ -137,8 +138,11 @@ def disk(root):
             alerts.append(f'{name}:disk_unknown')
             continue
         percent = usage.used * 100 // usage.total
-        report[name] = dict(free=usage.free, used_pct=percent, reserve=minimum * GIB)
-        if usage.free < minimum * GIB:
+        # /tmp may be a small independent tmpfs. Shared volumes are still
+        # checked under the stricter runtime/docker/db reserve separately.
+        reserve = (temporary if name == 'tmp' else minimum) * GIB
+        report[name] = dict(free=usage.free, used_pct=percent, reserve=reserve)
+        if usage.free < reserve:
             alerts.append(f'{name}:below_reserve')
         if percent >= 75:
             alerts.append(f'{name}:disk_{"critical" if percent >= 85 else "warning"}')

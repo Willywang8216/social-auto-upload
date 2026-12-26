@@ -182,6 +182,32 @@ def test_waiting_gate_and_backend_progress(tmp_path):
     assert ops.read_json(tmp_path / 'ci.json')['success'] is None
 
 
+def test_separate_tmpfs_reserve_preserves_runtime_headroom(tmp_path, monkeypatch):
+    scratch = tmp_path / 'tmpfs'
+    monkeypatch.setenv('TMPDIR', str(scratch))
+    monkeypatch.delenv('SAU_BUILD_MIN_GIB', raising=False)
+    monkeypatch.delenv('SAU_BUILD_TMP_MIN_GIB', raising=False)
+    free = {scratch: 11, tmp_path: 23}
+
+    def usage(path):
+        total = 12 if path == scratch else 97
+        available = free.get(path, 23)
+        return SimpleNamespace(total=total * ops.GIB, used=(total-available) * ops.GIB,
+                               free=available * ops.GIB)
+
+    monkeypatch.setattr(shutil, 'disk_usage', usage)
+    report, alerts = ops.disk(tmp_path)
+    assert report['tmp']['reserve'] == 2 * ops.GIB
+    assert report['runtime']['reserve'] == report['docker']['reserve'] == 15 * ops.GIB
+    assert not any(a.endswith(':below_reserve') for a in alerts)
+    free[tmp_path] = 14
+    free[scratch] = 1
+    assert {'runtime:below_reserve', 'tmp:below_reserve'} <= set(ops.disk(tmp_path)[1])
+    monkeypatch.setenv('SAU_BUILD_TMP_MIN_GIB', '0')
+    with pytest.raises(ValueError, match='invalid reserve'):
+        ops.disk(tmp_path)
+
+
 def test_low_space_blocks_before_build(tmp_path, monkeypatch):
     monkeypatch.setattr(sys, 'argv', ['ops_watchdog.py', str(tmp_path), 'preflight'])
     monkeypatch.setattr(shutil, 'disk_usage', lambda path: SimpleNamespace(total=100, used=77, free=14 * ops.GIB))
