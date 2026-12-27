@@ -405,6 +405,17 @@ def _eligible_targets(conn: sqlite3.Connection, now: str, excluded_accounts=(), 
          WHERE cp.id=CAST(substr(publish_job_targets.file_ref,15) AS INTEGER)
            AND publish_job_targets.file_ref=('campaign_post:' || cp.id)
            AND c.status IN ({contract.sql_in(blocked)})))'''
+    # Old workers sometimes persisted a receipt before persisting the poll
+    # state. Reconcile it even if media is gone or the campaign is parked.
+    # Keep backoff, parent ownership and account exclusion in force.
+    clause = f'''({clause}) OR (
+        status IN ('pending','retrying')
+        AND (next_attempt_at IS NULL OR julianday(next_attempt_at)<=julianday(?))
+        AND EXISTS (SELECT 1 FROM publish_jobs j WHERE j.id=publish_job_targets.job_id
+                    AND j.status IN ({contract.sql_in(contract.LIVE_JOB_STATES)}))
+        AND CASE WHEN json_valid(checkpoint_json) THEN
+            json_type(checkpoint_json,'$.provider_receipt')='object' ELSE 0 END)'''
+    params.append(now)
     gate = {}
     touched = None
     cursor = conn.execute(
@@ -413,12 +424,14 @@ def _eligible_targets(conn: sqlite3.Connection, now: str, excluded_accounts=(), 
     )
     for row in cursor:
         from myUtils.reviewed_recovery import predecessor_confirmed
-        if not predecessor_confirmed(conn, row):
+        checkpoint = _decode_checkpoint(row['checkpoint_json'])
+        polling = row['status'] == TARGET_AWAITING_DELIVERY or 'provider_receipt' in checkpoint
+        if not polling and not predecessor_confirmed(conn, row):
             continue
         account_key = key(row["account_ref"])
         if account_key in held:
             continue
-        if enforce_policy and row['status'] != TARGET_AWAITING_DELIVERY:
+        if enforce_policy and not polling:
             job_id = row['job_id']
             if job_id not in gate:
                 job = conn.execute('SELECT platform,payload_json FROM publish_jobs WHERE id=?',
@@ -432,7 +445,7 @@ def _eligible_targets(conn: sqlite3.Connection, now: str, excluded_accounts=(), 
                 gate[job_id] = (job[0], payload)
             platform, payload = gate[job_id]
             if platform in NSFW_RESTRICTED_PLATFORMS and not _media_allowed(
-                    payload, row['file_ref'], _decode_checkpoint(row['checkpoint_json']), preparing=True):
+                    payload, row['file_ref'], checkpoint, preparing=True):
                 continue
             if DAILY_PUBLISH_CAP > 0:
                 if touched is None:
@@ -1109,7 +1122,8 @@ def claim_next_targets(
         affected_jobs = set()
         for row in rows:
             current = _decode_checkpoint(row["checkpoint_json"])
-            if (current.get("admission") or {}).get("mode") == PROSPECTIVE_ADMISSION_MODE:
+            polling = row['status'] == TARGET_AWAITING_DELIVERY or 'provider_receipt' in current
+            if not polling and (current.get('admission') or {}).get('mode') == PROSPECTIVE_ADMISSION_MODE:
                 text, _ = _merge_checkpoint(row["checkpoint_json"], {"readiness": {
                     **(current.get("readiness") or {}), "ready": False, "phase": "preparing",
                     "stage": "preparing", "reasonCode": "media_preparation_required"}})
@@ -1121,7 +1135,7 @@ def claim_next_targets(
                     lease_owner = ?, lease_token = ?, lease_expires_at = ?, next_attempt_at = NULL
                 WHERE id = ? AND status = ?
                 """,
-                (TARGET_RUNNING, int(row["status"] != TARGET_AWAITING_DELIVERY), now,
+                (TARGET_RUNNING, int(not polling), now,
                  owner, secrets.token_urlsafe(32), expires, row["id"], row["status"]),
             )
             conn.execute("UPDATE publish_jobs SET started_at = COALESCE(started_at, ?) WHERE id = ?",

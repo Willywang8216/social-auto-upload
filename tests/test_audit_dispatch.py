@@ -109,3 +109,43 @@ def test_forged_projection_rejected(queue):
     normalized.payload['publishReadiness']['verifiedAt']='2030-01-01'
     with pytest.raises(admission.AdmissionError, match='readiness'):
         admission.validate_admission_snapshot(db,normalized,snapshot)
+
+
+@pytest.mark.parametrize('state', ['pending', 'retrying'])
+def test_legacy_receipt_obeys_backoff_parent_and_exclusion_but_never_recreates(queue, state):
+    db, path = queue
+    db.execute("UPDATE campaigns SET status='cancelled'")
+    db.execute("UPDATE publish_jobs SET payload_json='{}'")
+    receipt = {'provider_receipt': {'id': 'done', 'provider': 'facebook', 'status': 'delivered'}}
+    db.execute("UPDATE publish_job_targets SET status=?, schedule_at='2100-01-01', "
+               "next_attempt_at='2100-01-02', checkpoint_json=?", (state, json.dumps(receipt)))
+    assert not jobs.has_claimable_targets(db_path=path)
+    db.execute('UPDATE publish_job_targets SET next_attempt_at=NULL')
+    db.execute("UPDATE publish_jobs SET status='blocked'")
+    assert not jobs.has_claimable_targets(db_path=path)
+    db.execute("UPDATE publish_jobs SET status='pending'")
+    assert not jobs.claim_next_targets(db_path=path, excluded_accounts=['operator'])
+    assert jobs.has_claimable_targets(db_path=path)
+    target, = jobs.claim_next_targets(db_path=path)
+    assert target.attempts == 0 and target.checkpoint == receipt
+    import asyncio
+    from unittest.mock import Mock
+    from myUtils.worker import PublishWorker
+    provider = Mock(side_effect=AssertionError('duplicate submission'))
+    asyncio.run(PublishWorker(provider, db_path=path)._run_target_inline(target))
+    provider.assert_not_called()
+    assert jobs.get_target(target.id, db_path=path).status == 'succeeded'
+
+
+def test_incomplete_receipt_requires_review_instead_of_create(queue):
+    import asyncio
+    from unittest.mock import Mock
+    from myUtils.worker import PublishWorker
+    db, path = queue
+    db.execute('UPDATE publish_job_targets SET checkpoint_json=?',
+               (json.dumps({'provider_receipt': {'provider': 'facebook'}}),))
+    target, = jobs.claim_next_targets(db_path=path)
+    provider = Mock(side_effect=AssertionError('missing receipt is not permission to submit'))
+    asyncio.run(PublishWorker(provider, db_path=path)._run_target_inline(target))
+    provider.assert_not_called()
+    assert jobs.get_target(target.id, db_path=path).status == 'needs_review'

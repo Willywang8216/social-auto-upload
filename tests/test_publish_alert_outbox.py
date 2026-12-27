@@ -22,7 +22,7 @@ def database(tmp_path):
                                    config={}, db_path=path)
     job = jobs.enqueue_job(jobs.JobSpec(platform="threads", profile_id=profile.id,
                           payload={"message": "Original"},
-                          targets=[(f"account:{account.id}", "fixture.mp4", None)]), db_path=path)
+                          targets=[(f"account:{account.id}", "sfw_fixture.mp4", None)]), db_path=path)
     target = jobs.claim_next_targets(db_path=path, owner="fixture")[0]
     return path, job, target
 

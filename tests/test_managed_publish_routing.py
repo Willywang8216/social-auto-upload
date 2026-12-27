@@ -221,7 +221,7 @@ def test_real_managed_helper_holds_unavailable_configuration_without_create_or_r
         conn.close()
     from tests.legacy_queue import enqueue_legacy_job
     enqueue_legacy_job(jobs.JobSpec(platform="threads", profile_id=900, payload={"message": "fixture"},
-                     targets=[("account:900", "campaign_post:900", None)]), db_path=database)
+                     targets=[("account:900", "text-only", None)]), db_path=database)
     target = jobs.claim_next_targets(db_path=database, owner="routing-fixture")[0]
     saved = None
     if receipt:

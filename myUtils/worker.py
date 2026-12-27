@@ -1138,6 +1138,11 @@ class PublishWorker:
                 return
             receipt = delivery.state(payload).get("provider_receipt") or {}
             payload["_publish_max_attempts"] = self._config.retry.max_attempts
+            if ('provider_receipt' in delivery.state(payload) or target.delivery_state == 'awaiting_delivery') and (
+                    not isinstance(receipt, dict) or not receipt.get('provider') or not receipt.get('id')):
+                self._transition(target, jobs.mark_target_needs_review,
+                                 'Incomplete provider receipt; verify delivery before any new submission')
+                return
             if receipt:
                 await self._reconcile_target(target, job, payload, log)
                 return
