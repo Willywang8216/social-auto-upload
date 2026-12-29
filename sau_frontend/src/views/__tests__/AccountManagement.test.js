@@ -6,10 +6,12 @@ import { flush, mount, textContent } from '@/components/__tests__/test-renderer'
 // are irrelevant to these setup/action tests (values are assigned explicitly).
 vi.mock('vue', async (original) => ({ ...(await original()), vModelText: {}, vModelSelect: {} }))
 const api = vi.hoisted(() => ({ accounts: vi.fn(), profiles: vi.fn(), create: vi.fn(),
-  meta: vi.fn(), threads: vi.fn(), other: vi.fn(), select: vi.fn() }))
+  status: vi.fn(), verify: vi.fn(), meta: vi.fn(), threads: vi.fn(), other: vi.fn(), select: vi.fn() }))
+vi.mock('@/api/oauth', () => ({ oauthApi: { getStatus: api.status } }))
 vi.mock('@/stores/account', () => ({ useAccountStore: () => ({}) }))
 vi.mock('@/api/account', () => ({ accountApi: {
   getAccountsApi: api.accounts, getAccountGroups: async () => ({ data: [] }),
+  verifyDestination: api.verify,
   getAccountProfiles: async () => ({ data: [{ id: 1, name: 'First', count: 1 }, { id: 2, name: 'Second', count: 1 }] }),
 } }))
 vi.mock('@/api/profiles', () => ({ profilesApi: { list: api.profiles, createAccount: api.create } }))
@@ -57,6 +59,37 @@ async function open() {
 const message = (data, overrides = {}) => ({ source: popup, origin: 'https://api.example.invalid', data, ...overrides })
 
 describe('AccountManagement bounded OAuth', () => {
+  it.each(['youtube', 'twitter', 'tiktok'])('closes %s and confirms only the matching saved account', async platform => {
+    rows = [account(11, 1, platform)]
+    const state = await open()
+    state.onReauth(state.accounts[0])
+    await state.doOAuthConnect()
+    expect(api.other).toHaveBeenCalledWith({ accountId: 11, profileId: 1, accountName: 'same-name' })
+    const data = { status: 'ok', accountId: 11, state: 'bound-state' }
+    const type = `sau:${platform}-oauth`
+    await listeners.get('message')(message({ type, ok: true, data: { ...data, accountId: 12 } }))
+    expect(state.oauthBusy).toBe(true)
+    await listeners.get('message')(message({ type, ok: true, data }))
+    expect(state.showConnect).toBe(false)
+    expect(popup.close).toHaveBeenCalledOnce()
+    expect(listeners.has('message')).toBe(false)
+  })
+
+  it.each(['youtube', 'twitter', 'tiktok', 'instagram', 'facebook'])('reports a detached %s denial without success', async platform => {
+    rows = [account(11, 1, platform)]
+    const state = await open()
+    state.onReauth(state.accounts[0])
+    await state.doOAuthConnect()
+    api.status.mockResolvedValue({ data: { platform, accountId: 11,
+      lastRequest: { status: 'error', state: 'bound-state', accountId: 11 } } })
+    popup.closed = true
+    await vi.advanceTimersByTimeAsync(1500)
+    expect(state.oauthBusy).toBe(false)
+    expect(state.showConnect).toBe(true)
+    expect(state.toast).toContain('not completed')
+    expect(listeners.has('focus')).toBe(false)
+  })
+
   it('reconnects the exact clicked card, including its profile, without name lookup', async () => {
     const state = await open()
     state.onReauth(state.accounts[1])
@@ -161,7 +194,7 @@ describe('AccountManagement bounded OAuth', () => {
     expect(card.reconnectRequired).toBe(true)
     expect(card.isOverdue).toBe(false)
     expect(state.cookieStatusLabel(card)).toBe('Reconnect required')
-    expect(state.publishingRouteLabel(card)).toBe('Managed configured_unverified')
+    expect(state.publishingRouteLabel(card)).toBe('Managed · check pending')
     expect(state.expiryLabel(card)).toBe('No scheduled expiry')
     const text = textContent(view.root)
     expect(text).toContain('Native: Reconnect required')
@@ -171,12 +204,92 @@ describe('AccountManagement bounded OAuth', () => {
     expect(text).not.toContain('Validated at last check')
     expect(text).not.toContain('Token expired')
     card.nativeCredentials.state = 'unknown'
+    card.reconnectRequired = false
     card.nativeCredentials.token.mode = 'unknown'
-    expect(state.cookieStatusLabel(card)).toBe('Not validated')
+    expect(state.cookieStatusLabel(card)).toBe('Check pending')
     expect(state.expiryLabel(card)).toBe('Unknown')
     card.publishingRoute.enabled = false
     expect(state.publishingRouteLabel(card)).toBe('Disabled')
     card.readiness = { provider: 'sociamonials', ready: true, evidenceFresh: true }
     expect(state.publishingRouteLabel(card)).toBe('Disabled')
+  })
+})
+
+describe('OAuth completion and account facts', () => {
+  it('requires an unexpired timestamp even for a ready flag', async () => {
+    const state = await open()
+    const readiness = { ready: true, evidenceFresh: true }
+    const card = { enabled: true, readiness }
+    expect(state.publishingReady(card)).toBe(false)
+    readiness.expiresAt = new Date(Date.now() - 1000).toISOString()
+    expect(state.publishingReady(card)).toBe(false)
+    readiness.expiresAt = new Date(Date.now() + 1000).toISOString()
+    expect(state.publishingReady(card)).toBe(true)
+  })
+  it('opens in the click turn and cleans up an interrupted profile lookup', async () => {
+    const state = await open()
+    state.onReauth(state.accounts[0])
+    let done
+    api.profiles.mockReturnValueOnce(new Promise(resolve => { done = resolve }))
+    const pending = state.doOAuthConnect()
+    expect(window.open).toHaveBeenCalledOnce()
+    state.closeConnect()
+    done({ data: [{ id: 1 }] })
+    await pending
+    expect(popup.close).toHaveBeenCalledOnce()
+    expect(api.threads).not.toHaveBeenCalled()
+    expect(state.oauthBusy).toBe(false)
+  })
+  it('does not create a new account if the browser blocks the popup', async () => {
+    const state = await open()
+    state.openConnect({ platform: 'threads', account: 'new', profileId: 3 })
+    window.open.mockReturnValueOnce(null)
+    await state.doOAuthConnect()
+    expect(api.create).not.toHaveBeenCalled()
+    expect(state.oauthNotice).toContain('Popup blocked')
+  })
+  it('recovers a lost opener only for this exact completed server flow', async () => {
+    const state = await open()
+    state.onReauth(state.accounts[0])
+    await state.doOAuthConnect()
+    popup.closed = true
+    const last = { status: 'completed', accountId: 11, profileId: 1, state: 'bound-state' }
+    const response = lastRequest => ({ data: { platform: 'threads', accountId: 11, lastRequest } })
+    api.status.mockResolvedValueOnce(response({ ...last, state: 'old' }))
+      .mockResolvedValueOnce(response({ ...last, accountId: 22 })).mockResolvedValueOnce(response(last))
+    await vi.advanceTimersByTimeAsync(6500)
+    expect(state.showConnect).toBe(true)
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(state.showConnect).toBe(false)
+    expect(state.oauthBusy).toBe(false)
+    expect(listeners.has('message')).toBe(false)
+    expect(popup.close).toHaveBeenCalledOnce()
+    expect(state.toast).toContain('Re-authenticated')
+  })
+  it('ignores old callbacks and closes a saved account despite a failed list reload', async () => {
+    const state = await open()
+    state.onReauth(state.accounts[0]); await state.doOAuthConnect()
+    const handler = listeners.get('message')
+    const data = { type: 'sau:threads-oauth', ok: true, data: { accountId: 11, state: 'bound-state', status: 'ok' } }
+    await handler(message(data, { source: {} }))
+    expect(state.showConnect).toBe(true)
+    api.accounts.mockRejectedValueOnce(new Error('timeout'))
+    await handler(message(data))
+    expect(state.showConnect).toBe(false)
+    expect(state.toast).toContain('Connection saved')
+    expect(popup.close).toHaveBeenCalledOnce()
+  })
+  it('distinguishes a connected account from expired publish proof', async () => {
+    rows[0].connection = { status: 'connected' }
+    rows[0].publishReadiness = { ready: false, evidenceFresh: false, reasonCode: 'evidence_expired' }
+    const state = await open()
+    expect(state.cookieStatusLabel(state.accounts[0])).toBe('Connected')
+    state.filter = 'connected'; expect(state.filteredAccounts.map(a => a.id)).toEqual([11])
+    state.filter = 'ready'; expect(state.filteredAccounts).toHaveLength(0)
+    state.filter = 'attn'; expect(state.filteredAccounts).toHaveLength(0)
+    api.verify.mockRejectedValueOnce(new Error('offline'))
+    await state.verifyDestination(state.accounts[0])
+    expect(state.checkMessages[11]).toContain('not confirmed')
+    expect(state.cookieStatusLabel(state.accounts[0])).toBe('Connected')
   })
 })

@@ -640,3 +640,240 @@ def test_x_publish_refresh_rejection_is_failure_not_success(auth_db, monkeypatch
 def test_debug_token_subcode_alias_is_retained():
     verdict = token_state.provider_error({'code': 190, 'subcode': 460}, invalid=True)
     assert verdict.terminal and verdict.error_code == 190 and verdict.error_subcode == 460
+
+
+@pytest.mark.parametrize('platform', ['twitter', 'tiktok', 'youtube'])
+def test_renewal_retains_rotation_without_claiming_identity(auth_db, monkeypatch, platform):
+    from myUtils import prepared_publishers as pub, tiktok_auth
+    account = add(auth_db, platform, {'accessToken': 'old', 'refreshToken': 'before', 'openId': 'owner',
+        'channelId': 'ch', 'clientId': 'client', 'clientSecret': 'fake', 'twitterUserId': 'owner'})
+    grant = {'access_token': 'unverified', 'refresh_token': 'after', 'expires_in': 3600}
+    timeout = TimeoutError('sensitive-detail')
+    http = Mock()
+    http.post.return_value.status_code = 200
+    http.post.return_value.json.return_value = grant
+    http.get.side_effect = timeout
+    monkeypatch.setattr(pub, '_get_session', lambda *args: http)
+    monkeypatch.setattr(pub, 'refresh_twitter_access_token', Mock(return_value=grant))
+    monkeypatch.setattr(tiktok_auth, 'refresh_access_token', Mock(return_value=grant))
+    monkeypatch.setattr(tiktok_auth, 'fetch_user_info', Mock(side_effect=timeout))
+    worker = PublishWorker(Mock(), db_path=auth_db.db)
+    worker._renew_due(account)
+    current = stored(auth_db, account)
+    cfg = current.config
+    assert cfg['refreshToken'] == 'after' and cfg['accessToken'] == 'old'
+    assert cfg['_credentialRevision'] == 1 and cfg['_nativeCredentialState'] == 'warning'
+    assert not cfg.get('_needsReconnect') and not worker._maintenance_due(current)
+    assert not cfg.get('lastAutoRefreshAt') and 'sensitive-detail' not in json.dumps(cfg)
+    assert token_state.commit_failure(account, token_state.provider_error('invalid_grant'), db_path=auth_db.db) is None
+    if platform == 'youtube':
+        assert http.get.call_args.kwargs['params']['mine'] == 'true'
+
+
+def test_disabled_lock_and_reconnect_win_over_stale_renewal(auth_db, monkeypatch):
+    from myUtils import auto_renewal, tiktok_auth
+    worker = PublishWorker(Mock(), db_path=auth_db.db)
+    account = add(auth_db, 'tiktok', {'refreshToken': 'before', 'openId': 'owner'})
+    grant = Mock(return_value={'access_token': 'issued', 'refresh_token': 'after', 'open_id': 'owner'})
+    monkeypatch.setattr(tiktok_auth, 'refresh_access_token', grant)
+    monkeypatch.setattr(tiktok_auth, 'fetch_user_info', Mock(return_value={'data': {'user': {'open_id': 'owner'}}}))
+    with auto_renewal.account_flight(account, auth_db.db) as acquired:
+        assert acquired
+        worker._renew_due(account)
+        with pytest.raises(ValueError, match='already running'):
+            auth_db.backend._run_account_token_refresh(account_id=account.id, db_path=auth_db.db)
+    profiles.update_account(account.id, enabled=False, db_path=auth_db.db)
+    worker._renew_due(account)
+    profiles.update_account(account.id, enabled=True, db_path=auth_db.db)
+    token_state.commit_success(account, {'refreshToken': 'new-login'}, db_path=auth_db.db)
+    worker._renew_due(account)
+    grant.assert_not_called()
+    worker._renew_due(stored(auth_db, account))
+    grant.assert_called_once_with(refresh_token='new-login', session=None)
+    current = stored(auth_db, account)
+    assert current.config['refreshToken'] == 'after' and not current.config['accessTokenExpiresAt']
+    assert not worker._maintenance_due(current)
+
+
+def test_mismatched_tiktok_identity_never_replaces_grant(auth_db, monkeypatch):
+    from myUtils import tiktok_auth
+    account = add(auth_db, 'tiktok', {'refreshToken': 'before', 'openId': 'owner'})
+    monkeypatch.setattr(tiktok_auth, 'refresh_access_token', Mock(return_value={
+        'access_token': 'other', 'refresh_token': 'rotated', 'open_id': 'owner'}))
+    monkeypatch.setattr(tiktok_auth, 'fetch_user_info', Mock(return_value={'data': {'user': {'open_id': 'other'}}}))
+    worker = PublishWorker(Mock(), db_path=auth_db.db)
+    worker._alert_needs_reconnect = Mock()
+    worker._renew_due(account)
+    current = stored(auth_db, account)
+    assert current.config['refreshToken'] == 'before' and current.config['_needsReconnect']
+    assert not worker._maintenance_due(current)
+    worker._alert_needs_reconnect.assert_called_once()
+
+
+def test_legacy_threads_selfcheck_does_not_extend_expiry(auth_db, monkeypatch):
+    mock_threads(monkeypatch)
+    refresh = Mock(side_effect=AssertionError('must not rotate'))
+    monkeypatch.setattr(threads_auth, 'refresh_long_lived_token', refresh)
+    account = add(auth_db, config={'_nativeCredentialState': 'ok', 'threadUserId': 'thread-1',
+        'connectedAt': token_state.iso_now(), 'accessToken': 'new', 'accessTokenExpiresAt': future(39)})
+    worker = PublishWorker(Mock(), db_path=auth_db.db)
+    assert not worker._is_account_stale(account) and worker._maintenance_due(account)
+    worker._renew_due(account)
+    current = stored(auth_db, account)
+    assert not worker._maintenance_due(current)
+    assert current.config['accessTokenExpiresAt'] == account.config['accessTokenExpiresAt']
+    assert current.config['_nativeCredentialState'] == 'verified' and 'lastAutoRefreshAt' not in current.config
+    refresh.assert_not_called()
+
+
+@pytest.mark.parametrize('busy', [False, True])
+def test_worker_elapsed_time_renewal_never_overlaps(auth_db, busy):
+    from unittest.mock import AsyncMock
+    async def drive():
+        worker = PublishWorker(Mock(), db_path=auth_db.db)
+        release = asyncio.Event()
+        worker._run_maintenance_tick = AsyncMock(side_effect=release.wait)
+        if busy:
+            worker._tasks.update(asyncio.create_task(release.wait()) for _ in range(worker._config.max_concurrent))
+        worker._renewal_due = 0
+        await worker._tick()
+        await asyncio.sleep(0)
+        assert worker._maintenance_counter == 0 and worker._renewal_due > 0
+        worker._renewal_due = 0
+        await worker._tick()
+        release.set()
+        await worker._finish_shutdown()
+        worker._run_maintenance_tick.assert_awaited_once()
+        assert worker._maintenance_task is None
+    asyncio.run(drive())
+
+
+@pytest.mark.parametrize('provider,key', [('twitter', 'twitterUserId'), ('youtube', 'channelId'), ('tiktok', 'openId')])
+@pytest.mark.parametrize('outcome', ['ok', 'wrong', 'denied', 'stale'])
+def test_bound_popup_end_to_end(auth_db, monkeypatch, provider, key, outcome):
+    from myUtils import x_auth, tiktok_auth, youtube_auth
+    account = add(auth_db, provider, {key: 'owner', 'accessToken': 'unchanged'})
+    auth = {'twitter': x_auth, 'youtube': youtube_auth, 'tiktok': tiktok_auth}[provider]
+    url = 'https://provider.invalid/authorize'
+    monkeypatch.setattr(auth, 'build_authorize_url_from_env', Mock(return_value=(url, 'verifier', '') if provider == 'twitter' else url))
+    identity = 'stranger' if outcome == 'wrong' else 'owner'
+    grant = Mock(return_value={'access_token': 'access-private', 'refresh_token': 'refresh-private',
+                               'expires_in': 3600, 'open_id': 'owner'})
+    monkeypatch.setattr(auth, 'exchange_code_for_token', grant)
+    if provider == 'youtube':
+        monkeypatch.setattr(auth, 'fetch_my_channels', Mock(return_value={'items': [{'id': identity}]}))
+    else:
+        monkeypatch.setattr(auth, 'fetch_user_info', Mock(return_value={'data': {'id': identity, 'user': {'open_id': identity}}}))
+    client = auth_db.client
+    started = client.post(f'/oauth/{provider}/start', json={'accountId': account.id, 'profileId': account.profile_id,
+        'redirectUri': f'https://site.invalid/oauth/{provider}/callback'})
+    assert started.status_code == 200, started.get_json()
+    state = started.get_json()['data']['state']
+    status_url = f'/admin/oauth/status?platform={provider}&accountId={account.id}'
+    assert client.get(status_url).get_json()['data']['lastRequest']['state'] == state
+    if outcome == 'stale':
+        token_state.commit_success(account, {'accessToken': 'new-login'}, db_path=auth_db.db)
+    query = 'error=denied' if outcome == 'denied' else 'code=synthetic'
+    callback = f'/oauth/{provider}/callback?state={state}&{query}'
+    html = client.get(callback).get_data(as_text=True)
+    assert 'window.close()' in html and f'sau:{provider}-oauth' in html
+    assert ('ok: true' in html) == (outcome == 'ok')
+    client.get(callback)
+    assert grant.call_count == int(outcome in {'ok', 'wrong'})
+    response = client.get(status_url)
+    assert all(value not in html + response.get_data(as_text=True) for value in ('access-private', 'refresh-private', 'verifier'))
+    cfg = stored(auth_db, account).config
+    if outcome == 'stale':
+        assert cfg['accessToken'] == 'new-login'
+        return
+    last = response.get_json()['data']['lastRequest']
+    assert last['state'] == state and last['accountId'] == account.id
+    assert last['status'] == ('completed' if outcome == 'ok' else 'error')
+    assert cfg['accessToken'] == ('access-private' if outcome == 'ok' else 'unchanged')
+    assert cfg[key] == 'owner'
+
+
+def test_accounts_check_requires_current_grant_and_exact_channel(auth_db, monkeypatch):
+    from myUtils import prepared_publishers as pub
+    client = auth_db.client
+    add(auth_db, 'threads', {'connectedAt': token_state.iso_now(), '_nativeCredentialState': 'ok',
+        'accessToken': 'secret-value', 'threadUserId': 'one'})
+    account = add(auth_db, 'youtube', {'connectedAt': token_state.iso_now(), 'channelId': 'mine',
+        'accessToken': 'secret-value', 'accessTokenExpiresAt': future(1)})
+    rows = client.get('/api/accounts').get_json()['data']
+    assert len(rows) == 2 and 'secret-value' not in json.dumps(rows)
+    assert all(row['connection']['status'] == 'connected' and not row['publishReadiness']['ready'] for row in rows)
+    http = Mock()
+    monkeypatch.setattr(pub, '_get_session', lambda *args: http)
+    def reply(data):
+        r = Mock(status_code=200)
+        r.json.return_value = data
+        return r
+    valid = reply({'scope': 'https://www.googleapis.com/auth/youtube.upload', 'expires_in': 3600})
+    http.get.side_effect = [reply({'scope': 'readonly', 'expires_in': 3600}), valid,
+        reply({'items': [{'id': 'wrong'}]}), valid, reply({'items': [{'id': 'mine'}]})]
+    endpoint = f'/api/accounts/{account.id}/check'
+    for status in [422, 422, 200]:
+        res = client.post(endpoint, json={'destination': True})
+        assert res.status_code == status, res.get_json()
+    proof = res.get_json()['data']['publishReadiness']
+    assert proof['ready'] and proof['evidenceFresh'] and proof['expiresAt']
+    assert http.get.call_count == 5 and not http.post.called
+    def ready():
+        return sum(r['ready'] for r in client.get('/api/accounts/health').get_json()['data'])
+    assert ready() == 1
+    with sqlite3.connect(auth_db.db) as conn:
+        conn.execute("UPDATE publish_destination_readiness SET expires_at='2000-01-01 00:00:00'")
+    assert ready() == 0
+
+
+def test_analytics_reads_owner_without_rotating_or_forwarding_bearer(auth_db, monkeypatch):
+    import requests
+    from myUtils import analytics_store, analytics_sync, do_spaces, tiktok_auth
+    from myUtils.analytics import tiktok_analytics
+    add(auth_db, 'tiktok', {'accessToken': 'wrong-account'}, name='other')
+    owner = add(auth_db, 'tiktok', {'accessToken': 'owner-access', 'refreshToken': 'single-use'})
+    grant = Mock(side_effect=AssertionError('analytics should never rotate credentials'))
+    monkeypatch.setattr(tiktok_auth, 'refresh_access_token', grant)
+    listing = Mock(return_value=[])
+    monkeypatch.setattr(tiktok_analytics, 'list_videos', listing)
+    monkeypatch.setattr(analytics_sync, '_store_videos', Mock(return_value=0))
+    assert analytics_sync._sync_tiktok(owner, auth_db.db, Mock()) == 0
+    assert listing.call_args.args[0] == 'owner-access'
+    analytics_store.upsert_video(account_id=owner.id, platform='tiktok', platform_video_id='123', db_path=auth_db.db)
+    monkeypatch.setattr(do_spaces, 'exists', lambda key: False)
+    query = Mock()
+    query.return_value.json.return_value = {'data': {'videos': [{'id': '123', 'cover_image_url': 'https://cdn.invalid/test'}]}}
+    image = Mock(return_value=Mock(ok=False, status_code=403, content=b''))
+    monkeypatch.setattr(requests, 'post', query)
+    monkeypatch.setattr(requests, 'get', image)
+    assert auth_db.client.get('/analytics/thumbnail/unknown').status_code == 404
+    assert auth_db.client.get('/analytics/thumbnail/123').status_code == 302
+    assert query.call_args.kwargs['headers']['Authorization'] == 'Bearer owner-access'
+    assert 'Authorization' not in image.call_args.kwargs.get('headers', {})
+    grant.assert_not_called()
+
+
+@pytest.mark.parametrize('platform,key,listing', [
+    ('facebook', 'pageId', 'list_page_videos'), ('instagram', 'igUserId', 'list_ig_media'),
+    ('threads', 'threadUserId', 'list_threads_posts'), ('youtube', 'channelId', 'list_channel_videos')])
+def test_analytics_never_exchanges_tokens(monkeypatch, platform, key, listing):
+    import importlib
+    import requests
+    from myUtils import analytics_sync
+    module = importlib.import_module(f'myUtils.analytics.{platform}_analytics')
+    fetch = Mock(return_value=[])
+    monkeypatch.setattr(module, listing, fetch)
+    monkeypatch.setattr(analytics_sync, '_store_videos', Mock(return_value=0))
+    exchange = Mock(side_effect=AssertionError('analytics must not rotate'))
+    monkeypatch.setattr(requests, 'get', exchange)
+    monkeypatch.setattr(requests, 'post', exchange)
+    session = Mock(get=exchange, post=exchange)
+    account = SimpleNamespace(enabled=True, config={key: 'owner', 'accessToken': 'saved',
+        'accessTokenExpiresAt': future(1), 'refreshToken': 'single-use'})
+    assert analytics_sync._SYNC_FUNCTIONS[platform](account, None, session) == 0
+    assert 'saved' in fetch.call_args.args
+    exchange.assert_not_called()
+    account.config['accessTokenExpiresAt'] = future(-1)
+    with pytest.raises(ValueError, match='expired'):
+        analytics_sync._SYNC_FUNCTIONS[platform](account, None, session)

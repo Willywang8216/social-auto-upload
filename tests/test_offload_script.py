@@ -610,7 +610,8 @@ notify "$1" "$2"
             import db.createTable as create_table
 
             create_table.bootstrap(db)
-            with sqlite3.connect(db) as conn:
+            from contextlib import closing
+            with closing(sqlite3.connect(db)) as conn, conn:
                 conn.execute(
                     "INSERT INTO storage_backends (slug,label,provider,bucket,region,endpoint,access_key,secret_key,enabled) "
                     "VALUES ('legacy','L','rclone','drive','','sau/videoFile','','',1)"
@@ -641,12 +642,15 @@ notify "$1" "$2"
             plan_dir = root / "plan"
             source_text = (Path(__file__).resolve().parents[1] / "offload_to_drive.sh").read_text()
             body = source_text.split("build_route_plan() {", 1)[1].split("\n}", 1)[0]
+            if os.name == 'nt':
+                # Git Bash may resolve python3 to the Store alias, not this venv.
+                body = '  python3() { "' + Path(_sys.executable).as_posix() + '" "$@"; }\n' + body
             script = (
                 'DB="$TEST_DB"\nPLAN_DIR="$TEST_PLAN"\nSRC="$TEST_SRC"\nEXCLUDES="$TEST_EXCLUDES"\n'
                 "build_route_plan() {\n" + body + "\n}\nbuild_route_plan\n"
             )
             result = subprocess.run(
-                ["bash", "-c", script],
+                ["bash", "-s"], input=script.encode('utf-8'),
                 env={
                     **os.environ,
                     "TEST_DB": str(db),
@@ -654,11 +658,10 @@ notify "$1" "$2"
                     "TEST_SRC": str(repo),
                     "TEST_EXCLUDES": str(excludes),
                 },
-                text=True,
                 capture_output=True,
             )
             self.assertEqual(result.returncode, 0, result.stderr)
-            self.assertIn("# route_plan", result.stdout)
+            self.assertIn(b"# route_plan", result.stdout)
             self.assertEqual((plan_dir / "videoFile.published").read_text().split(), ["pub.mp4"])
             self.assertEqual((plan_dir / "videoFile.inbox").read_text().split(), ["new.mp4"])
 

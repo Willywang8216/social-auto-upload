@@ -138,6 +138,26 @@ class WallClockTests(unittest.TestCase):
 
 
 class PlanShiftTests(ScheduleShiftTestCase):
+    def test_rejects_missing_and_ambiguous_dst_slots(self):
+        from zoneinfo import ZoneInfo
+        zone = ZoneInfo('America/New_York')
+        for origin in [datetime(2026, 3, 7, 7, 30), datetime(2026, 10, 31, 5, 30)]:
+            with self.assertRaisesRegex(ValueError, 'ambiguous'):
+                ss.shift_wall_clock(origin, 1, zone)
+
+    def test_preview_keeps_receipts_and_apply_rejects_changed_slot(self):
+        target = self._target(when='2026-11-01T13:00:00')
+        change = ss.plan_shift(db_path=self.db_path).changes[0]
+        with contextlib.closing(sqlite3.connect(self.db_path)) as conn, conn:
+            conn.execute("UPDATE publish_job_targets SET schedule_at='2026-11-01T13:01:00' WHERE id=?", (target,))
+            self.assertFalse(jobs.apply_planned_shift(conn, change))
+            conn.execute('UPDATE publish_job_targets SET checkpoint_json=? WHERE id=?',
+                         ('{"provider_receipt":{"id":"already-sent"}}', target))
+        plan = ss.plan_shift(db_path=self.db_path)
+        self.assertEqual(plan.changes, [])
+        self.assertEqual(plan.skipped[0]['targetId'], target)
+        self.assertEqual(ss.apply_shift(db_path=self.db_path).applied, 0)
+
     def test_basic_n_day_shift(self):
         self._target(when="2026-11-01T13:00:00", key="basic")
         plan = ss.plan_shift(db_path=self.db_path, days=3)
@@ -334,6 +354,7 @@ class ShiftApiTests(unittest.TestCase):
         self._tmp.cleanup()
 
     def _seed(self) -> int:
+        self.enterContext(patch.object(ss, '_now_utc', return_value=datetime(2026, 10, 31)))
         job = enqueue_legacy_job(
             jobs.JobSpec(
                 platform="twitter",
@@ -383,6 +404,25 @@ class ShiftApiTests(unittest.TestCase):
         self.assertEqual(body["data"]["mode"], "apply")
         self.assertEqual(body["data"]["summary"]["applied"], 1)
         self.assertEqual(self._schedule(target_id), "2026-11-04T13:00:00")
+
+    def test_invalid_apply_and_empty_filters_cannot_expand_to_every_account(self):
+        target = self._seed()
+        for body in [{'apply': 'false'}, {'apply': 1}, {'days': True}, {'days': 1.5},
+                     {'scope': []}, {'scope': {'accountIds': []}}, {'scope': {'accountIds': [False]}},
+                     {'scope': {'status': []}}, {'scope': {'from': '2026-11-01x'}},
+                     {'scope': {'from': '2026-11-03', 'to': '2026-11-02'}}, {'scope': {'to': '9999-12-31'}},
+                     {'scope': {'accountId': 1}}, {'scope': {}, 'accountIds': [1]}]:
+            response = self.client.post('/jobs/schedule/shift', json={'apply': True, **body})
+            self.assertEqual(response.status_code, 400, body)
+        self.assertEqual(self._schedule(target), '2026-11-01T13:00:00')
+
+    def test_horizon_applies_to_both_preview_and_write(self):
+        target = self._seed()
+        with patch.dict('os.environ', {'SAU_PUBLISH_HORIZON_DAYS': '2'}):
+            for apply in [False, True]:
+                response = self.client.post('/jobs/schedule/shift', json={'days': 3, 'apply': apply})
+                self.assertEqual(response.status_code, 400)
+        self.assertEqual(self._schedule(target), '2026-11-01T13:00:00')
 
     def test_shift_endpoint_rejects_bad_days(self) -> None:
         import json

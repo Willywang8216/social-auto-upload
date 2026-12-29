@@ -4,8 +4,9 @@
     <div class="toolbar">
       <div class="seg" role="tablist" aria-label="Connection filter">
         <button :class="{ on: filter === 'all' }" @click="filter = 'all'" role="tab">All</button>
-        <button :class="{ on: filter === 'ready' }" @click="filter = 'ready'" role="tab">Ready</button>
-        <button :class="{ on: filter === 'attn' }" @click="filter = 'attn'" role="tab">Needs auth</button>
+        <button :class="{ on: filter === 'connected' }" @click="filter = 'connected'" role="tab">Connected</button>
+        <button :class="{ on: filter === 'ready' }" @click="filter = 'ready'" role="tab">Publish ready</button>
+        <button :class="{ on: filter === 'attn' }" @click="filter = 'attn'" role="tab">Needs attention</button>
       </div>
       <div class="filter-field" title="Filter by nickname, account name, or platform">
         <component :is="icons.search" :width="14" :height="14" class="filter-icon" />
@@ -77,7 +78,7 @@
       </span>
       <div class="spacer"></div>
       <button class="btn-ghost" @click="runHealthCheck">
-        <component :is="icons.spark" :width="15" :height="15" /> Run health check
+        <component :is="icons.spark" :width="15" :height="15" /> Reload status
       </button>
       <button class="btn-ghost" @click="onRefreshAll" :disabled="refreshAllBusy">
         <component :is="icons.oauth" :width="15" :height="15" /> {{ refreshAllBusy ? 'Refreshing…' : 'Refresh tokens' }}
@@ -278,17 +279,24 @@
           </div>
         </div>
         <div v-if="acct.nativeCredentials" class="acct-handle" style="padding:0 14px 10px" :title="acct.nativeCredentials.reason">
-          <div>Native: {{ cookieStatusLabel(acct) }} · {{ acct.nativeCredentials.reason }}</div>
+          <div>Native: {{ nativeStateLabel(acct.nativeCredentials.state) }} · {{ acct.nativeCredentials.reason }}</div>
           <div>{{ nativeExpiryDetails(acct) }}</div>
           <div>Last checked: {{ acct.nativeCredentials.lastCheckedAt || 'not checked' }}</div>
+          <div v-if="acct.connection?.lastRefreshAt">Token updated: {{ acct.connection.lastRefreshAt }}</div>
+          <div v-if="acct.connection?.nextRetryAt">Next renewal retry: {{ acct.connection.nextRetryAt }}</div>
           <div v-if="acct.publishingRoute?.provider === 'sociamonials'">Managed primary and native OAuth are verified separately.</div>
         </div>
         <div class="acct-handle" style="padding:0 14px 10px">
-          <div>{{ acct.readiness?.reason || 'Fresh exact destination authorization has not been verified.' }}</div>
-          <div>Verified: {{ acct.readiness?.checkedAt || 'not checked' }} · expires: {{ acct.readiness?.expiresAt || 'unknown' }}</div>
+          <div v-if="acct.readiness?.reasonCode === 'evidence_expired'">Publishing check expired. This does not disconnect the account.</div>
+          <div v-else>{{ acct.readiness?.reason || 'Fresh exact destination authorization has not been verified.' }}</div>
+          <div v-if="acct.readiness?.checkedAt">Publishing check: {{ acct.readiness.checkedAt }} · valid until {{ acct.readiness.expiresAt || 'unknown' }}</div>
+          <div v-if="checkMessages[acct.id]" role="status">{{ checkMessages[acct.id] }}</div>
           <div v-if="acct.readiness?.nextAttemptAt">Next retry / reset: {{ acct.readiness.nextAttemptAt }}</div>
         </div>
         <div class="acct-actions" @click.stop>
+          <button v-if="canVerify(acct)" class="mini-btn" :disabled="checking.has(acct.id)" @click="verifyDestination(acct)">
+            {{ checking.has(acct.id) ? 'Checking…' : 'Check publishing' }}
+          </button>
           <button class="mini-btn" :class="{ accent: cookieStatusClass(acct) !== 'ck-valid' }" @click="onReauth(acct)">
             <component :is="icons.oauth" :width="13" :height="13" />
             {{ acct.reconnectRequired ? 'Reconnect native' : 'Re-auth' }}
@@ -315,7 +323,7 @@
     </div>
 
     <!-- Connect modal -->
-    <div v-if="showConnect" class="overlay" @click="showConnect = false">
+    <div v-if="showConnect" class="overlay" @click="closeConnect">
       <div class="modal" @click.stop>
         <div class="modal-head">
           <div class="dz-ic" style="width:38px;height:38px;border-radius:10px">
@@ -325,10 +333,10 @@
             <h2>{{ connectData.accountId != null ? 'Re-authorize account' : 'Connect an account' }}</h2>
             <div class="ms">Capture &amp; encrypt a platform session</div>
           </div>
-          <button class="modal-x" @click="showConnect = false">✕</button>
+          <button class="modal-x" @click="closeConnect">✕</button>
         </div>
 
-        <div class="modal-body">
+        <div class="modal-body" :inert="oauthBusy" :aria-busy="oauthBusy">
           <!-- Platform picker -->
           <label style="display:block;font-size:12px;font-weight:600;color:var(--text-2);margin-bottom:8px">Platform</label>
           <div class="plat-grid">
@@ -404,7 +412,7 @@
               </div>
               <div class="qr-info">
                 <span class="qs"><span class="d"></span>OAuth Authorization</span>
-                <p>Click "Connect with OAuth" to open {{ platformLabel(connectData.platform) }}'s authorization page. You'll grant API access — no cookies or passwords needed. Tokens are stored encrypted and auto-refreshed.</p>
+                <p role="status">{{ oauthNotice || `Authorize ${platformLabel(connectData.platform)} in the new window. This dialog closes once the server saves the connection.` }}</p>
                 <div class="note">
                   <component :is="icons.about" />
                   <p>Your platform password is never sent to Socialupload. OAuth credentials stay on the server; connection success is shown only after they are verified and saved.</p>
@@ -432,7 +440,7 @@
               <div class="steps" v-if="connectData.platform === 'telegram'">
                 <div class="step"><span class="num">1</span><span>Set <code>{{ connectData.config.botTokenEnv || 'TELEGRAM_BOT_TOKEN' }}</code> in the worker's <code>.env</code> with the bot token from <code>@BotFather</code>.</span></div>
                 <div class="step"><span class="num">2</span><span>Add one or more chat ids — channels (<code>@channel_name</code>), groups, or numeric ids (<code>-100123…</code>). One bot → many targets.</span></div>
-                <div class="step"><span class="num">3</span><span>Save the account, then "Run health check" to confirm each chat is reachable.</span></div>
+                <div class="step"><span class="num">3</span><span>Save the account, then use “Check publishing” to verify the destination.</span></div>
               </div>
               <div class="steps" v-else-if="connectData.platform === 'discord'">
                 <div class="step"><span class="num">1</span><span>Set <code>{{ connectData.config.webhookUrlEnv || 'DISCORD_WEBHOOK_URL' }}</code> in <code>.env</code>.</span></div>
@@ -489,12 +497,13 @@
           </template>
         </div>
 
+        <p v-if="oauthBusy" role="status" class="oauth-progress">{{ oauthNotice }}</p>
         <div class="modal-foot">
           <span class="ms" style="align-self:center;font-size:12px;color:var(--text-3)">
             {{ connectData.platform ? platformLabel(connectData.platform) : 'Select a platform' }}
           </span>
           <div class="spacer"></div>
-          <button class="btn-sec" @click="showConnect = false">Cancel</button>
+          <button class="btn-sec" @click="closeConnect">Cancel</button>
           <button
             v-if="connectMethod === 'oauth'"
             class="btn-primary"
@@ -530,8 +539,8 @@
     </div>
 
     <!-- Toast -->
-    <div v-if="toast" class="toast">
-      <component :is="icons.check" :width="15" :height="15" /> {{ toast }}
+    <div v-if="toast" class="toast" role="status">
+      {{ toast }}
     </div>
   </div>
 </template>
@@ -548,6 +557,8 @@ import { youtubeApi } from '@/api/youtube'
 import { twitterApi } from '@/api/twitter'
 import { icons } from '@/utils/icons'
 import { getApiBaseUrl } from '@/utils/api-url'
+import { openOAuthWindow } from '@/utils/oauth-window'
+import { oauthApi } from '@/api/oauth'
 import {
   telegramFieldDefs,
   youtubeFieldDefs,
@@ -780,8 +791,9 @@ const platformsPresent = computed(() => {
 
 const filteredAccounts = computed(() => {
   let list = accounts.value
-  if (filter.value === 'ready') list = list.filter(a => a.connectionLabel === 'Ready')
-  else if (filter.value === 'attn') list = list.filter(a => a.connectionLabel !== 'Ready')
+  if (filter.value === 'connected') list = list.filter(a => a.connection?.status === 'connected')
+  else if (filter.value === 'ready') list = list.filter(a => publishingReady(a))
+  else if (filter.value === 'attn') list = list.filter(a => a.enabled && (a.reconnectRequired || ['configured', 'missing'].includes(a.connection?.status) || ['warning','configuration_required'].includes(a.nativeCredentials?.state)))
   if (platformFilter.value) list = list.filter(a => a.platformSlug === platformFilter.value)
   if (groupFilter.value) {
     if (groupFilter.value === '__none__') {
@@ -900,23 +912,28 @@ const platformShort = (slug) => PLATFORM_META[slug]?.short || '?'
 const platformLabel = (slug) => PLATFORM_META[slug]?.label || slug
 const defaultAvatar = (name) => `https://ui-avatars.com/api/?name=${encodeURIComponent(name)}&background=random&size=84&bold=true`
 
+const clock = ref(Date.now())
+const publishingReady = a => a.enabled !== false && a.readiness?.ready === true && a.readiness?.evidenceFresh === true
+  && Date.parse(a.readiness.expiresAt) > clock.value
 const cookieStatusClass = (acct) => {
+  if (acct.connection?.status === 'disabled') return 'ck-soon'
+  if (acct.connection?.status === 'connected' && !['expiring', 'warning', 'configuration_required'].includes(acct.nativeCredentials?.state)) return 'ck-valid'
   if (acct.nativeCredentials) {
     if (['reconnect_required', 'expired', 'missing'].includes(acct.nativeCredentials.state)) return 'ck-exp'
     return acct.nativeCredentials.state === 'valid' ? 'ck-valid' : 'ck-soon'
   }
   if (acct.isOverdue || acct.reconnectRequired || acct.connectionLabel === 'Missing' || acct.connectionLabel === 'Token expired') return 'ck-exp'
   if (acct.isExpiringWithin24h || acct.isExpiringWithin7d) return 'ck-soon'
-  return acct.readiness?.ready === true && acct.readiness?.evidenceFresh === true ? 'ck-valid' : 'ck-soon'
+  return publishingReady(acct) ? 'ck-valid' : 'ck-soon'
 }
 const cookieStatusLabel = (acct) => {
+  if (acct.connection?.status === 'disabled') return 'Disabled'
+  if (acct.reconnectRequired) return 'Reconnect required'
+  if (acct.connection?.status === 'connected') return 'Connected'
+  if (acct.connection?.status === 'missing') return 'Not connected'
+  if (acct.connection?.status === 'configured') return 'Configured'
   if (acct.nativeCredentials) return nativeStateLabel(acct.nativeCredentials.state)
-  if (acct.reconnectRequired && !acct.isOverdue) return 'Reconnect required'
-  const cls = cookieStatusClass(acct)
-  const isOAuth = acct.authType === 'oauth'
-  if (cls === 'ck-exp') return isOAuth ? 'Token expired' : 'Expired'
-  if (cls === 'ck-soon') return acct.isExpiringWithin24h || acct.isExpiringWithin7d ? (isOAuth ? 'Token expiring' : 'Expiring') : 'Not validated'
-  return acct.readiness?.ready === true && acct.readiness?.evidenceFresh === true ? 'Verified destination' : 'Not validated'
+  return publishingReady(acct) ? 'Verified destination' : 'Check connection'
 }
 const expiryLabel = (acct) => {
   if (acct.nativeCredentials) return tokenExpiryLabel(acct.nativeCredentials.token)
@@ -925,13 +942,13 @@ const expiryLabel = (acct) => {
     const d = Math.floor(acct.secondsRemaining / 86400)
     return d > 0 ? `in ${d}d` : `in ${Math.floor(acct.secondsRemaining / 3600)}h`
   }
-  return acct.connectionLabel === 'Ready' ? (acct.authType === 'oauth' ? 'token' : 'session') : '—'
+  return acct.expiresAt || '—'
 }
 const nativeStateLabel = (state) => ({
   reconnect_required: 'Reconnect required', expired: 'Token / data access expired',
   missing: 'Native credentials missing', warning: 'Validation warning',
-  unknown: 'Not validated', expiring: 'Native expiry approaching', valid: 'Validated at last check',
-}[state] || 'Not validated')
+  unknown: 'Check pending', configuration_required: 'Configuration required', expiring: 'Native expiry approaching', valid: 'Validated at last check',
+}[state] || 'Check pending')
 const tokenExpiryLabel = (token) => token?.mode === 'never' ? 'No scheduled expiry'
   : token?.mode === 'unknown' || !token?.expiresAt ? 'Unknown' : token.expiresAt.slice(0, 10)
 const nativeExpiryDetails = (acct) => {
@@ -951,12 +968,37 @@ const publishingRouteLabel = (acct) => {
   const proof = acct.readiness
   if (acct.enabled === false || route?.enabled === false) return 'Disabled'
   const label = (proof?.provider || route?.provider) === 'sociamonials' ? 'Managed' : 'Native'
-  if (proof?.ready === true && proof?.evidenceFresh === true) return `${label} verified ready`
-  return `${label} ${proof?.phase || proof?.status || 'configured_unverified'}`
+  if (publishingReady(acct)) return `${label} verified ready`
+  if (proof?.phase === 'blocked_intent') return `${label} · action needed`
+  return `${label} · check pending`
 }
 
 /* Actions */
-const flash = (msg) => { toast.value = msg; setTimeout(() => { toast.value = null }, 3000) }
+let flashTimer, clockTimer, loadSequence = 0
+const flash = msg => {
+  clearTimeout(flashTimer)
+  toast.value = msg
+  flashTimer = setTimeout(() => { toast.value = null }, 6000)
+}
+const checking = ref(new Set())
+const checkMessages = ref({})
+const canVerify = a => a.enabled && (a.publishingRoute?.provider === 'sociamonials' ||
+  ['facebook','instagram','threads','tiktok','youtube','bluesky','telegram','nw_sw_blog','teaching_blog'].includes(a.platformSlug))
+const verifyDestination = async acct => {
+  if (!canVerify(acct) || checking.value.has(acct.id)) return
+  checking.value.add(acct.id)
+  delete checkMessages.value[acct.id]
+  try {
+    const { data } = await accountApi.verifyDestination(acct.id)
+    if (data?.accountId !== acct.id || !publishingReady({ ...acct, readiness: data.publishReadiness })) throw new Error()
+    checkMessages.value[acct.id] = 'Publishing access verified. No post was sent.'
+  } catch {
+    checkMessages.value[acct.id] = 'Publishing access not confirmed. Check permissions or retry later. Connection unchanged.'
+  } finally {
+    await loadAccounts()
+    checking.value.delete(acct.id)
+  }
+}
 
 const onReauth = (acct) => {
   // Pass the actual profile (name + id) so the connect modal pre-selects the
@@ -1016,10 +1058,7 @@ const onRemove = async (acct) => {
   } catch (e) { flash('Remove failed: ' + e.message) }
 }
 const runHealthCheck = async () => {
-  try {
-    await accountApi.getHealthSummary()
-    flash('Health check complete')
-  } catch (e) { flash('Health check failed: ' + e.message) }
+  if (await loadAccounts()) flash('Account status updated')
 }
 
 /* Connect modal */
@@ -1028,6 +1067,12 @@ const connectMethod = ref('qr')
 const connectData = ref({ platform: null, account: '', accountId: null, profile: '', profileId: null, paste: '', config: {} })
 const connectProfiles = ref([])
 let oauthCleanup = null
+const oauthNotice = ref('')
+const closeConnect = () => {
+  oauthCleanup?.()
+  oauthNotice.value = ''
+  showConnect.value = false
+}
 const importBusy = ref(false)
 const oauthBusy = ref(false)
 const manualBusy = ref(false)
@@ -1070,6 +1115,7 @@ const loginStatusLabel = computed(() => {
 
 const openConnect = (initial = {}) => {
   oauthCleanup?.()
+  oauthNotice.value = ''
   connectData.value = {
     platform: initial.platform || null,
     account: initial.account || '',
@@ -1105,13 +1151,29 @@ const onConfigFieldUpdate = ({ key, value }) => {
 /* Start OAuth flow for supported platforms */
 const doOAuthConnect = async () => {
   if (!connectData.value.platform || oauthBusy.value) return
-  oauthBusy.value = true
+  const { platform, accountId: clickedId, profileId: chosenProfile, account } = connectData.value
+  const accountName = account.trim()
+  if (chosenProfile == null || !accountName) return flash('Select a specific profile and account name first')
+  let flow
   try {
-    const { platform, accountId: clickedId } = connectData.value
-    const accountName = connectData.value.account.trim()
+    flow = openOAuthWindow({
+      onEnd: () => { oauthBusy.value = false; oauthCleanup = null },
+      onNotice: text => { oauthNotice.value = text; if (text.startsWith('Selection not saved')) flash(text) },
+      onError: text => { oauthNotice.value = text; flash(text) },
+      onSaved: async () => {
+        showConnect.value = false
+        oauthNotice.value = ''
+        flash(`${clickedId != null ? 'Re-authenticated' : 'Connected'} ${accountName}. Publishing access is checked separately.`)
+        if (!await loadAccounts()) flash('Connection saved. Reload status to update the account list.')
+      },
+    })
+    oauthBusy.value = true
+    oauthCleanup = flow.cancel
+    oauthNotice.value = 'Waiting for authorization…'
     const profilesRes = await profilesApi.list()
+    if (!flow.active()) return
     const allProfiles = profilesRes?.data || profilesRes || []
-    const profile = allProfiles.find(p => String(p.id) === String(connectData.value.profileId))
+    const profile = allProfiles.find(p => String(p.id) === String(chosenProfile))
     if (!profile || !accountName) throw new Error('Select a specific profile and account name first')
     const profileId = profile.id
     let accountId = clickedId
@@ -1130,6 +1192,7 @@ const doOAuthConnect = async () => {
       const created = await profilesApi.createAccount(profileId, { accountName, platform, authType: 'oauth' })
       accountId = (created?.data || created)?.id
       if (!accountId) throw new Error('Failed to create account')
+      if (!flow.active()) { await loadAccounts(); return }
       connectData.value.accountId = accountId
       await loadAccounts()
     }
@@ -1138,77 +1201,17 @@ const doOAuthConnect = async () => {
     const api = { tiktok: tiktokApi, facebook: metaApi, instagram: metaApi, threads: threadsApi,
       youtube: youtubeApi, twitter: twitterApi }[platform]
     if (!api) throw new Error('OAuth is not supported for this platform')
-    // Open the popup BEFORE any await. window.open outside the click's
-    // user-activation window is blocked by the browser, which turned every
-    // reconnect into a silent no-op: the start request succeeded server-side and
-    // the user saw nothing at all.
-    const popup = window.open('about:blank', 'oauth-popup', 'width=600,height=700,scrollbars=yes')
-    if (!popup) throw new Error('Popup blocked - please allow popups for this site')
-    let oauthRes
-    try {
-      oauthRes = await api.startOAuth(payload)
-    } catch (e) { popup.close(); throw e }
-    const authorizeUrl = oauthRes?.data?.authorizeUrl
-    const state = oauthRes?.data?.state
-    if (!authorizeUrl || !state) { popup.close(); throw new Error('No authorization URL/state returned') }
-    const callbackOrigin = new URL(oauthRes?.data?.callbackOrigin || getApiBaseUrl() || window.location.origin, window.location.origin).origin
-    popup.location.replace(authorizeUrl)
-    const isMeta = platform === 'facebook' || platform === 'instagram'
-    const expectedType = `sau:${isMeta ? 'meta' : platform}-oauth`
-    let selecting = false
-    let checkClosed, expiryTimer
-    const cleanup = () => {
-      clearInterval(checkClosed)
-      clearTimeout(expiryTimer)
-      window.removeEventListener('message', handler)
-      oauthCleanup = null
-      oauthBusy.value = false
-    }
-    const saved = async (result) => {
-      if (result?.status !== 'ok' || String(result.accountId) !== String(accountId) || result.state !== state) {
-        throw new Error('Server did not confirm the selected account was saved')
-      }
-      cleanup()
-      popup.close()
-      flash(clickedId != null ? `Re-authenticated ${accountName}` : `Connected ${accountName} via OAuth`)
-      showConnect.value = false
-      await loadAccounts()
-    }
-    const handler = async (event) => {
-      if (event.source !== popup || event.origin !== callbackOrigin) return
-      const message = event.data
-      const result = message?.data
-      const legacyError = !isMeta && platform !== 'threads' && message?.type === expectedType
-        && message.ok === false && result?.state == null
-      if (result?.state !== state && !legacyError) return
-      if (isMeta && message.type === 'sau:meta-oauth-selection') {
-        if (selecting || typeof result.selectedId !== 'string') return
-        selecting = true
-        try {
-          const response = await metaApi.completeSelection({ state, selectedId: result.selectedId })
-          if (response?.code !== 200) throw new Error(response?.msg || 'Selection was not saved')
-          await saved(response.data)
-        } catch (e) { flash('Selection not saved: ' + e.message) }
-        finally { selecting = false }
-      } else if (message.type === expectedType) {
-        if (message.ok && !result.selectedPage && !result.tokenData) {
-          try { await saved(result) } catch (e) { flash('OAuth not saved: ' + e.message) }
-        } else if (!message.ok) {
-          cleanup()
-          popup.close()
-          flash('OAuth failed: ' + (result?.error || message.error || 'Unknown error'))
-          await loadAccounts()
-        }
-      }
-    }
-    window.addEventListener('message', handler)
-    checkClosed = setInterval(() => {
-      if (popup.closed) { cleanup(); loadAccounts() }
-    }, 1000)
-    expiryTimer = setTimeout(() => { cleanup(); popup.close(); flash('OAuth selection expired — reconnect to try again') }, 15 * 60 * 1000)
-    oauthCleanup = cleanup
-  } catch (e) { flash('OAuth failed: ' + e.message) }
-  finally { if (!oauthCleanup) oauthBusy.value = false }
+    if (!flow.active()) return
+    const { data } = await api.startOAuth(payload)
+    if (!flow.active()) return
+    const origin = new URL(data?.callbackOrigin || getApiBaseUrl() || window.location.origin, window.location.origin).origin
+    flow.start({ url: data?.authorizeUrl, origin, state: data?.state, platform, profileId, accountId,
+      getStatus: oauthApi.getStatus, select: metaApi.completeSelection })
+  } catch (e) {
+    const message = 'OAuth failed: ' + e.message
+    if (flow) flow.fail(message)
+    else { oauthNotice.value = message; flash(message) }
+  }
 }
 
 const doImport = async () => {
@@ -1261,9 +1264,13 @@ const doManualConnect = async () => {
 /* Load accounts on mount — uses /api/accounts which returns the enriched
    shape directly (with cookieStatus, expiresAt, handle, profile). */
 const loadAccounts = async () => {
+  const seq = ++loadSequence
   try {
     const res = await accountApi.getAccountsApi()
-    const list = res?.data || res || []
+    if (seq !== loadSequence) return false
+    const list = res?.data ?? res
+    if (!Array.isArray(list)) throw new Error('Invalid account list')
+    clock.value = Date.now()
     // Map to the shape the component expects (merge with PLATFORM_META)
     accounts.value = list.map(a => {
       const native = a.nativeCredentials || null
@@ -1280,7 +1287,8 @@ const loadAccounts = async () => {
         platform: PLATFORM_META[a.platform]?.label || a.platform,
         authType: a.authType || 'cookie',
         // Publishing readiness is separate from native token expiry/health.
-        connectionLabel: readiness?.ready === true && readiness?.evidenceFresh === true ? 'Ready' : 'Not validated',
+        connection: a.connection,
+        connectionLabel: a.connection?.status || 'unknown',
         connectionDetail: a.handle || '',
         // Profile metadata — id is the join key, name/slug come straight from
         // the profiles table so the UI can show "Profile: NW" instead of the
@@ -1292,7 +1300,7 @@ const loadAccounts = async () => {
         isOverdue: isExpired,
         isExpiringWithin24h: isSoon,
         isExpiringWithin7d: isSoon,
-        reconnectRequired: native ? native.reconnectRequired : isExpired,
+        reconnectRequired: a.connection?.status === 'reconnect_required' || (native ? native.reconnectRequired : isExpired),
         secondsRemaining: null,
         cookieStatus: a.cookieStatus,
         expiresAt: a.expiresAt,
@@ -1302,7 +1310,11 @@ const loadAccounts = async () => {
         enabled: a.enabled !== false,
       }
     })
-  } catch (e) { console.warn('Failed to load accounts:', e) }
+    return true
+  } catch {
+    if (seq === loadSequence) flash('Account status unavailable. Reload to retry.')
+    return false
+  }
 }
 
 const loadGroups = async () => {
@@ -1328,10 +1340,14 @@ const accounts = ref([])
 onMounted(async () => {
   await Promise.all([loadAccounts(), loadGroups(), loadProfiles()])
 })
-onBeforeUnmount(() => oauthCleanup?.())
+onMounted(() => { clockTimer = setInterval(() => { clock.value = Date.now() }, 30000) })
+onBeforeUnmount(() => { ++loadSequence; oauthCleanup?.(); clearInterval(clockTimer); clearTimeout(flashTimer) })
 </script>
 
 <style scoped>
+.oauth-progress { padding: 0 20px; overflow-wrap: anywhere; }
+.acct-actions { flex-wrap: wrap; }
+.acct-handle { white-space: normal; overflow-wrap: anywhere; }
 .acct-logo-wrap {
   position: relative;
   width: 42px;

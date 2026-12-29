@@ -5,18 +5,15 @@
 # --min-age 10m is a mid-write guard only (NOT retention). Installed 2026-09-04.
 # Cron runs as `will`, but the SAU container mounts videoFile/ as root, so most
 # media is root-owned and rclone-as-will cannot unlink it. Therefore transfer is
-# `rclone copy` and local deletion is a SEPARATE verified step that sudo-unlinks
-# (see purge_verified_sources); the rclone config stays readable only to `will`.
+# immutable copy, download verification and a separate guarded unlink
+# (myUtils.offload_guard); the rclone config stays readable only to `will`.
 #
 # The loop this implements, end to end:
 #   素材上傳 → 發布 → offload 到 GDrive（省空間）→ 到點抓回來發 → 發完清除
 #
-#   * files still needed LOCALLY are never touched: artifacts of in-flight
-#     targets (running/retrying), of pending targets due within 30 minutes
-#     (claim-race window), files with no file_records row (unrestoreable),
-#     and videoFile/_library/** (tools/reddit_schedule.py enumerates it
-#     straight off disk)
-#   * everything else - INCLUDING future-scheduled posts - is moved, and
+#   * pin all outstanding work, including future slots, uncertain deliveries,
+#     recovery copies, unregistered sources and videoFile/_library/**.
+#   * only inactive, recoverable assets can be evicted. First,
 #     file_records is updated with the remote location + backend id so
 #     myUtils.worker can download it back at claim time
 #     (worker._resolve_file_path / worker._ensure_artifact_paths_local)
@@ -379,6 +376,8 @@ if excludes_path and Path(excludes_path).is_file():
         excluded.add(re.sub(r"\\(.)", r"\1", line.lstrip("/")))
 
 try:
+    from myUtils.offload_guard import live_keys, safe_key
+    excluded.update(live_keys(conn))
     targets = conn.execute(
         "SELECT t.status AS status, j.payload_json AS payload_json "
         "FROM publish_job_targets t JOIN publish_jobs j ON j.id = t.job_id"
@@ -432,7 +431,7 @@ try:
         if split is None or split[0] != root:
             continue
         key = split[1]
-        if not key or key in excluded:
+        if not safe_key(root, key) or key in excluded:
             continue
         # Mid-write guard, applied HERE rather than via rclone's --min-age.
         # rclone refuses to combine --files-from with ANY other filter:
@@ -992,32 +991,20 @@ PY
       for tier in published inbox; do
         list="$PLAN_DIR/$d.$tier"
         [ -s "$list" ] || continue
-        destination_root="$DST/$tier/$d"
-        # Copy, verify and persist restore metadata before purging each root.
-        # Do not skip the per-file verification pass when rclone reports a copy
-        # error: it can still have copied readable siblings, while the purge path
-        # stages root-owned unreadable files individually and fails closed per file.
-        #
-        # NOTE: only --files-from may be passed here. rclone aborts with
-        #   "the usage of --files-from overrides all other filters, it should be
-        #    used alone or with --files-from-raw"
-        # when it is combined with --exclude-from, which made every run fail
-        # (rc=1, 85 occurrences, nothing offloaded). The exclusion is not needed
-        # anyway: build_route_plan already drops every keep-local path from the
-        # plan, so the include can never re-admit an in-flight/due-soon file.
-        # --files-from must be the ONLY filter (no --min-age, no --exclude-from):
-        # rclone aborts when it is combined with anything else, and the age guard
-        # now lives in the route plan. See build_route_plan.
-        if ! "${RC[@]}" copy "$source_root" "$destination_root" \
-             --files-from "$list" \
-             --transfers 4 --checkers 8 --stats-one-line -v 2>&1; then
-          echo "[$(ts)] copy reported errors under $source_root ($tier); checking each source before any unlink"
-        fi
-        if ! PURGE_INCLUDE="$list" REGISTER_ENDPOINT="sau/$tier/$d" \
-             purge_verified_sources "$source_root" "$destination_root"; then
-          echo "[$(ts)] could not remove all verified sources under $source_root ($tier)"
-          rc=1
-        fi
+        # Never overwrite a prior object via bulk copy. The guard rechecks the
+        # queue and exact mapping inside the final short write transaction.
+        while IFS= read -r relative; do
+          [ -n "$relative" ] || continue
+          if (cd "$SRC" && python3 -B -m myUtils.offload_guard "$DB" "$DST" \
+               "$source_root" "$relative" "sau/$tier/$d" "$RCLONE_BIN" "$CONF" \
+               "$SRC/logs/offload-verified.sqlite3"); then
+            continue
+          else
+            guard_rc=$?
+            if [ "$guard_rc" -ne 75 ]; then rc=1; fi
+            note_deferred "$d/$relative" || rc=1
+          fi
+        done < "$list" || rc=1
       done
     done
   fi

@@ -70,8 +70,14 @@ def shift_wall_clock(dt_utc: datetime, days: int, operator_tz: tzinfo) -> dateti
     shifted_local = datetime.combine(
         local.date() + timedelta(days=int(days)), local.time()
     )
-    localised = shifted_local.replace(tzinfo=operator_tz)
-    return localised.astimezone(timezone.utc).replace(tzinfo=None)
+    candidates = set()
+    for fold in (0, 1):
+        utc = shifted_local.replace(tzinfo=operator_tz, fold=fold).astimezone(timezone.utc)
+        if utc.astimezone(operator_tz).replace(tzinfo=None) == shifted_local:
+            candidates.add(utc.replace(tzinfo=None))
+    if len(candidates) != 1:
+        raise ValueError('Shift would land in an ambiguous or nonexistent local time; choose another day')
+    return candidates.pop()
 
 
 def local_date_range_to_utc(
@@ -289,6 +295,7 @@ def _fetch_selected_rows(
 
     sql = f"""
         SELECT t.id, t.job_id, t.account_ref, t.file_ref, t.schedule_at, t.status,
+               t.checkpoint_json, t.delivery_state, t.lease_token,
                j.platform, j.profile_id, cp.campaign_id AS campaign_id
         FROM publish_job_targets t
         JOIN publish_jobs j ON j.id = t.job_id
@@ -326,6 +333,10 @@ def _remove_selected_bookings(
             times.remove(slot)
 
 
+def _now_utc():
+    return datetime.now(tz=timezone.utc).replace(tzinfo=None)
+
+
 def plan_shift(
     *,
     db_path: Path,
@@ -336,6 +347,7 @@ def plan_shift(
     operator_tz: tzinfo | None = None,
     now: datetime | None = None,
     workspace_id: str | None = None,
+    enforce_window: bool = False,
 ) -> ShiftPlan:
     """Compute (but never write) the shifted, collision-free schedule.
 
@@ -344,11 +356,11 @@ def plan_shift(
     final allocated time, and — for anything the allocator pushed beyond the
     plain shift — the reason (``"min gap"`` or ``"daily cap"``).
     """
-    if int(days) < 1:
+    if type(days) is not int or not 1 <= days <= 3650:
         raise ValueError("days must be a positive integer (forward move only)")
     scope = scope or ShiftScope()
     tz = operator_tz or po._operator_timezone()
-    now = now or datetime.now(tz=timezone.utc).replace(tzinfo=None)
+    now = now or _now_utc()
     gap = max(1, min_gap_minutes if min_gap_minutes is not None else po.MIN_GAP_MINUTES)
     cap = max(0, max_per_day if max_per_day is not None else po.MAX_POSTS_PER_ACCOUNT_PER_DAY)
 
@@ -356,13 +368,22 @@ def plan_shift(
         db_path=db_path, scope=scope, workspace_id=workspace_id
     )
 
+    from myUtils import jobs
+    eligible, skipped = [], []
+    for row in rows:
+        historical = row['status'] in TERMINAL_STATUSES
+        if ((historical and enforce_window) or row['lease_token'] is not None
+                or (not historical and jobs._recovery_has_submission_evidence(row['checkpoint_json'], row['delivery_state']))):
+            skipped.append({'targetId': row['id'], 'reason': 'Protected, leased or already submitted'})
+        else:
+            eligible.append(row)
+    rows = eligible
     booked = po._load_booked_slots(db_path)
     _remove_selected_bookings(booked, rows)
 
     # Group by account and allocate in chronological order of the *shifted*
     # time so the earliest target keeps its slot and later ones walk forward.
     planned: list[tuple[int, datetime, sqlite3.Row, datetime]] = []
-    skipped: list[dict] = []
     for row in rows:
         original = po._parse_schedule(row["schedule_at"])
         if original is None:
@@ -435,6 +456,10 @@ def plan_shift(
             original_in_past=original <= now,
         ))
 
+    if enforce_window:
+        from myUtils.submissions import validate_schedule_window
+        for change in changes:
+            validate_schedule_window(jobs._utc_datetime(change.new), now=now)
     changes.sort(key=lambda c: (c.new, c.target_id))
     return ShiftPlan(
         days=int(days),
@@ -475,6 +500,7 @@ def apply_shift(
     operator_tz: tzinfo | None = None,
     now: datetime | None = None,
     workspace_id: str | None = None,
+    enforce_window: bool = False,
     backup: bool = False,
 ) -> ShiftApplyResult:
     """Plan and write the shift, re-planning under the slot reservation lock.
@@ -496,6 +522,7 @@ def apply_shift(
             operator_tz=operator_tz,
             now=now,
             workspace_id=workspace_id,
+            enforce_window=enforce_window,
         )
         applied = 0
         write_skipped: list[dict] = []

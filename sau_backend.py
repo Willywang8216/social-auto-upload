@@ -1798,29 +1798,39 @@ def _run_account_connection_check(*, account_id: int, db_path: Path):
         raise exc
 
 
-def _run_account_token_refresh(*, account_id: int, db_path: Path, mode: str = "manual"):
+def _run_account_token_refresh(*, account_id: int, db_path: Path, mode: str = 'manual', snapshot=None, skew=300):
+    from myUtils.auto_renewal import account_flight
     account = profile_registry.get_account(account_id, db_path=db_path)
+    with account_flight(account, db_path) as acquired:
+        if not acquired:
+            raise ValueError('Refresh already running; reload account status shortly')
+        current = profile_registry.get_account(account_id, db_path=db_path)
+        if not current.enabled and (snapshot is not None or mode != 'manual'):
+            raise ValueError('Account disabled')
+        if token_state.fingerprint(current) != token_state.fingerprint(snapshot or account):
+            raise token_state.StaleCredentialUpdate()
+        if snapshot is not None and not _is_refreshable_account_stale(current, skew_seconds=skew):
+            raise ValueError('Account no longer due for refresh')
+        return _refresh_locked(current, db_path=db_path, mode=mode)
+
+
+def _refresh_locked(account, *, db_path, mode):
+    from myUtils import auto_renewal
+    account_id = account.id
+    rotation = {}
     config = dict(account.config or {})
     now = datetime.now(timezone.utc).replace(microsecond=0).isoformat(timespec='seconds')
 
+    if (account.platform in {'twitter', 'tiktok', 'youtube'} and
+            profile_registry.effective_auth_type(config, account.auth_type, account.platform) == 'cookie'):
+        raise ValueError('Cookie accounts cannot renew OAuth credentials')
     try:
+        if account.platform in {'tiktok', 'youtube', 'twitter'}:
+            patch = auto_renewal.maintain_short(account.platform, config, rotation, mode=mode)
+            updated = token_state.require_saved(token_state.commit_validation(account, patch, db_path=db_path))
+            config = updated.config or {}
+            summary = f'{account.platform} credentials refreshed and identity verified'
         if account.platform == profile_registry.PLATFORM_TIKTOK:
-            refresh_token = str(config.get('refreshToken') or '').strip()
-            if not refresh_token:
-                raise ValueError('TikTok account is missing refreshToken')
-            token_payload = tiktok_auth.refresh_access_token(refresh_token=refresh_token)
-            access_token = str(token_payload.get('access_token') or '')
-            user_info = tiktok_auth.fetch_user_info(access_token=access_token) if access_token else {}
-            config = prepared_publishers._apply_tiktok_token_payload(config, token_payload, user_info)
-            config.update({
-                'openId': token_payload.get('open_id') or config.get('openId') or '',
-                'scope': token_payload.get('scope') or config.get('scope') or '',
-                'displayName': user_info.get('data', {}).get('user', {}).get('display_name') or config.get('displayName') or '',
-                'avatarUrl': user_info.get('data', {}).get('user', {}).get('avatar_url') or config.get('avatarUrl') or '',
-                ('lastAutoRefreshAt' if mode == 'auto' else 'lastManualRefreshAt'): now,
-            })
-            updated = token_state.require_saved(token_state.commit_success(
-                account, token_state.credential_changes(account.config or {}, config), db_path=db_path))
             _append_tiktok_review_event(
                 'refresh',
                 {
@@ -1840,63 +1850,19 @@ def _run_account_token_refresh(*, account_id: int, db_path: Path, mode: str = "m
                 db_path=db_path,
             )
             summary = f"TikTok refreshed: {config.get('displayName') or updated.account_name}"
-        elif account.platform == profile_registry.PLATFORM_YOUTUBE:
-            refreshed = prepared_publishers.refresh_youtube_access_token(config)
-            config.update({
-                'accessToken': refreshed['access_token'],
-                'accessTokenUpdatedAt': now,
-                ('lastAutoRefreshAt' if mode == 'auto' else 'lastManualRefreshAt'): now,
-            })
-            expires_in = refreshed.get('expires_in')
-            if expires_in:
-                config['accessTokenExpiresAt'] = (
-                    datetime.now(timezone.utc) + timedelta(seconds=int(expires_in))
-                ).isoformat(timespec='seconds')
-            channel_items = refreshed.get('channel', {}).get('items', []) if isinstance(refreshed.get('channel'), dict) else []
-            if channel_items:
-                snippet = channel_items[0].get('snippet', {}) if isinstance(channel_items[0], dict) else {}
-                config['channelTitle'] = snippet.get('title', config.get('channelTitle', ''))
-                avatar_url = snippet.get('thumbnails', {}).get('default', {}).get('url')
-                if avatar_url:
-                    config['avatarUrl'] = avatar_url
-            updated = token_state.require_saved(token_state.commit_success(
-                account, token_state.credential_changes(account.config or {}, config), db_path=db_path))
-            summary = f"YouTube refreshed: {config.get('channelTitle') or updated.account_name}"
+        elif account.platform in {'youtube', 'twitter'}:
+            pass  # already saved above
         elif account.platform == profile_registry.PLATFORM_THREADS:
             patch = token_maintenance.maintain_threads(config, mode=mode)
-            updated = token_state.require_saved(token_state.commit_success(account, patch, db_path=db_path))
+            updated = token_state.require_saved(token_state.commit_validation(account, patch, db_path=db_path))
             config = updated.config or {}
             summary = f"Threads refreshed: {config.get('threadsUserName') or updated.account_name}"
         elif account.platform in {profile_registry.PLATFORM_FACEBOOK, profile_registry.PLATFORM_INSTAGRAM}:
             patch = token_maintenance.maintain_meta(
                 config, account.platform, mode=mode, margin_seconds=_LONG_LIVED_REFRESH_MARGIN_SECONDS)
-            updated = token_state.require_saved(token_state.commit_success(account, patch, db_path=db_path))
+            updated = token_state.require_saved(token_state.commit_validation(account, patch, db_path=db_path))
             config = updated.config or {}
             summary = f"{account.platform.capitalize()} native credentials validated and synced"
-        elif account.platform == profile_registry.PLATFORM_TWITTER:
-            twitter_auth_type = str(config.get("twitterAuthType") or account.auth_type or "cookie").strip().lower()
-            if twitter_auth_type == "cookie":
-                raise ValueError("Twitter cookie accounts do not support token refresh; use OAuth 2.0 API mode instead")
-
-            def _persist_twitter_refresh(updated_config):
-                token_state.require_saved(token_state.commit_success(
-                    account, token_state.credential_changes(account.config or {}, updated_config), db_path=db_path))
-
-            # Single-flight with the worker/publish paths: re-read under the
-            # lock, skip if another refresher already rotated the token, and
-            # persist the rotated refresh token before releasing the lock.
-            config, _twitter_refreshed = prepared_publishers.refresh_twitter_token_single_flight(
-                config,
-                account_id=account_id,
-                db_path=db_path,
-                persist=_persist_twitter_refresh,
-                extra_fields={
-                    ('lastAutoRefreshAt' if mode == 'auto' else 'lastManualRefreshAt'): now,
-                },
-                clear_markers=True,
-            )
-            updated = profile_registry.get_account(account_id, db_path=db_path)
-            summary = f"Twitter refreshed: @{config.get('twitterUserName') or updated.account_name}"
         else:
             raise ValueError('Refresh is implemented only for TikTok, YouTube, Threads, Facebook, Instagram, and Twitter')
 
@@ -1917,6 +1883,10 @@ def _run_account_token_refresh(*, account_id: int, db_path: Path, mode: str = "m
             _record_meta_selfcheck_failure(account=account, config=account.config or {}, db_path=db_path, exc=exc)
             # Do not leak HTTP URLs or raw token endpoint bodies through the API.
             exc = token_state.CredentialError(token_state.safe_error(exc))
+        elif account.platform in {'youtube', 'tiktok', 'twitter'}:
+            token_state.commit_failure(account, exc, db_path=db_path, backoff_base=120, rotation=rotation)
+            if not isinstance(exc, x_auth.TwitterOAuthError):
+                exc = token_state.CredentialError(token_state.safe_error(exc))
         if account.platform == profile_registry.PLATFORM_TIKTOK:
             _append_tiktok_review_event(
                 'refresh',
@@ -1930,7 +1900,6 @@ def _run_account_token_refresh(*, account_id: int, db_path: Path, mode: str = "m
         event_error = str(exc)
         event_metadata = {'timestamp': now, 'mode': mode}
         if account.platform == profile_registry.PLATFORM_TWITTER:
-            token_state.commit_failure(account, exc, db_path=db_path, backoff_base=300)
             event_error = token_state.safe_error(exc)
             event_metadata.update(token_state.classify_failure(exc))
             # Retain the diagnostic field consumed by existing status clients.
@@ -2084,7 +2053,13 @@ def _is_refreshable_account_stale(account: profile_registry.Account, *, skew_sec
         from myUtils import sociamonials_fallback
         if sociamonials_fallback.prefers_sociamonials(account, platform=account.platform):
             return False
-    if config.get('_needsReconnect'):
+    if not getattr(account, 'enabled', True) or config.get('_needsReconnect'):
+        return False
+    if account.platform in {'twitter', 'tiktok', 'youtube'} and not config.get('accessTokenExpiresAt'):
+        last = token_state.parse_time(config.get('lastAutoRefreshAt') or config.get('lastManualRefreshAt'))
+        if last and timedelta(0) <= token_state.utc_now() - last < timedelta(minutes=15):
+            return False
+    if profile_registry.effective_auth_type(config, account.auth_type, account.platform) == 'cookie':
         return False
     retry_at = prepared_publishers._parse_iso_datetime(str(config.get('_nextMaintenanceAttemptAt') or ''))
     if retry_at is not None and retry_at > prepared_publishers._utc_now():
@@ -2170,7 +2145,7 @@ def _run_refreshable_account_maintenance(
             results.append({'accountId': account.id, 'platform': account.platform, 'accountName': account.account_name, 'status': 'up_to_date'})
             continue
         stale += 1
-        if account.platform == profile_registry.PLATFORM_TIKTOK and not str(config.get('refreshToken') or '').strip():
+        if account.platform == 'tiktok' and not prepared_publishers._config_value(config, 'refreshToken'):
             skipped += 1
             results.append({'accountId': account.id, 'platform': account.platform, 'accountName': account.account_name, 'status': 'missing_refresh_token'})
             continue
@@ -2178,7 +2153,8 @@ def _run_refreshable_account_maintenance(
             results.append({'accountId': account.id, 'platform': account.platform, 'accountName': account.account_name, 'status': 'would_refresh'})
             continue
         try:
-            updated = _run_account_token_refresh(account_id=account.id, db_path=db_path, mode=mode)
+            updated = _run_account_token_refresh(account_id=account.id, db_path=db_path, mode=mode,
+                                                 snapshot=account, skew=expiring_within_seconds)
             refreshed += 1
             updated_accounts.append(_account_payload(updated))
             results.append({'accountId': updated.id, 'platform': updated.platform, 'accountName': updated.account_name, 'status': 'refreshed'})
@@ -2565,19 +2541,20 @@ def _render_oauth_closer(*, ok: bool, message: str, data=None, msg_type: str = '
     ``window.close()`` from a non-script top frame.
     """
     import json as _json
-    data_json = _html_safe_json(data or {})
+    public = {k: v for k, v in (data or {}).items() if k in {'state', 'status', 'accountId', 'profileId', 'platform'}}
+    data_json = _html_safe_json(public)
     ok_js = 'true' if ok else 'false'
     origin_js = _json.dumps(_oauth_post_message_origin())
     return f"""<html><head><meta charset="utf-8"></head><body>
 <p style="font-family:sans-serif;padding:24px;text-align:center">{_html_escape(str(message))}</p>
+<p style="text-align:center">If this tab stays open, return to Accounts. You may close this tab manually.</p>
+<button type="button" onclick="window.close()">Close window</button>
 <script>
   (function() {{
     var msg = {{ type: {msg_type!r}, ok: {ok_js}, data: {data_json} }};
     try {{
       if (window.opener && !window.opener.closed) window.opener.postMessage(msg, {origin_js});
-    }} catch (e) {{
-      try {{ window.opener.postMessage({{ type: {msg_type!r}, ok: {ok_js} }}, {origin_js}); }} catch (e2) {{}}
-    }}
+    }} catch (e) {{ /* Accounts also checks the persisted result. */ }}
     var tries = 0;
     (function attemptClose() {{
       try {{ window.close(); }} catch (e) {{}}
@@ -2587,6 +2564,22 @@ def _render_oauth_closer(*, ok: bool, message: str, data=None, msg_type: str = '
   }})();
 </script>
 </body></html>"""
+
+
+def _oauth_started(authorize_url, state_token, redirect_uri):
+    callback = urlparse(redirect_uri)
+    return jsonify({'code': 200, 'msg': 'ok', 'data': {
+        'authorizeUrl': authorize_url, 'state': state_token,
+        'callbackOrigin': f'{callback.scheme}://{callback.netloc}',
+    }}), 200
+
+
+def _oauth_popup(provider, state, result=None, status=200):
+    saved = bool(result and result.get('status') == 'ok' and result.get('accountId'))
+    message = 'Authorization saved.' if saved else 'Authorization not confirmed. Return to Accounts to check the result.'
+    html = _render_oauth_closer(ok=saved, message=message, data={**(result or {}), 'state': state},
+                                msg_type=f'sau:{provider}-oauth')
+    return Response(html, status=status, mimetype='text/html', headers={'Cache-Control': 'no-store'})
 
 
 def _render_meta_picker(state_token, platform, candidates):
@@ -2709,7 +2702,7 @@ def youtube_oauth_start():
         if raw_account_id in (None, ''):
             raise ValueError('Please save the YouTube account before connecting OAuth')
         account_id = int(raw_account_id)
-        account = profile_registry.get_account(account_id, db_path=db_path)
+        account = profile_registry.get_account(account_id, workspace_id=_workspace_scope(), db_path=db_path)
         if account.platform != profile_registry.PLATFORM_YOUTUBE:
             raise ValueError('OAuth connect is only available for YouTube accounts on this route')
         state_token = youtube_auth.build_state_token()
@@ -2723,15 +2716,7 @@ def youtube_oauth_start():
             scopes=tuple(str(scope) for scope in scopes),
             client_id_env=client_id_env,
         )
-        youtube_review.create_oauth_request(
-            state_token=state_token,
-            profile_id=account.profile_id,
-            account_id=account.id,
-            account_name=account.account_name,
-            redirect_uri=redirect_uri,
-            scopes=[str(scope) for scope in scopes],
-            db_path=db_path,
-        )
+        _bind_short_oauth(account, data, state_token, redirect_uri, scopes, db_path)
         account_events.record_event(
             account_id=account.id,
             profile_id=account.profile_id,
@@ -2745,148 +2730,58 @@ def youtube_oauth_start():
         )
     except Exception as exc:  # noqa: BLE001
         return jsonify({'code': 400, 'msg': str(exc), 'data': None}), 400
-    return jsonify({'code': 200, 'msg': 'ok', 'data': {'authorizeUrl': authorize_url, 'state': state_token}}), 200
+    return _oauth_started(authorize_url, state_token, redirect_uri)
 
 
 @app.route('/oauth/youtube/callback', methods=['GET'])
 def youtube_oauth_callback():
-    db_path = _current_db_path()
-    state_token = str(request.args.get('state', '') or '')
-    code = str(request.args.get('code', '') or '')
-    error = str(request.args.get('error', '') or '')
-    request_state = youtube_review.get_oauth_request(state_token, db_path=db_path)
-    if not request_state:
-        return Response('Unknown YouTube OAuth state', status=400, mimetype='text/plain')
+    return _complete_short_oauth('youtube', youtube_review)
 
-    if error:
-        youtube_review.complete_oauth_request(state_token, status='error', error_text=error, result={'state': state_token, 'error': error}, db_path=db_path)
-        if request_state.account_id:
-            account_events.record_event(
-                account_id=request_state.account_id,
-                profile_id=request_state.profile_id,
-                platform=profile_registry.PLATFORM_YOUTUBE,
-                account_name=request_state.account_name or '',
-                action='oauth_callback',
-                status='error',
-                summary='YouTube OAuth callback failed',
-                error_text=error,
-                metadata={'state': state_token},
-                db_path=db_path,
-            )
-        return Response(f"""<html><body><script>
-            if (window.opener) {{
-              window.opener.postMessage({{ type: 'sau:youtube-oauth', ok: false, error: {_html_safe_json(error)} }}, {_oauth_post_message_origin()!r});
-            }}
-            window.close();
-            </script><p>YouTube authorization failed. You may close this window.</p></body></html>""" , mimetype='text/html')
 
+def _bind_short_oauth(account, data, state_token, redirect_uri, scopes, db_path, code_verifier=None):
+    if data.get('profileId') not in (None, '') and int(data['profileId']) != account.profile_id:
+        raise ValueError('Selected account is not in this profile')
+    oauth_state.create(account.platform, account, state_token=state_token, redirect_uri=redirect_uri,
+                       scopes=list(map(str, scopes)), db_path=db_path, principal_id=_oauth_principal_id(),
+                       code_verifier=code_verifier)
+
+
+def _complete_short_oauth(provider, review):
+    from myUtils.auto_renewal import exchange_login
+    db = _current_db_path()
+    state = str(request.args.get('state') or '')
     try:
-        if not request_state.account_id:
-            raise ValueError('YouTube OAuth request is missing accountId')
-        account = profile_registry.get_account(int(request_state.account_id), db_path=db_path)
-        config = dict(account.config or {})
-        client_id_env = str(config.get('clientIdEnv') or youtube_auth.CLIENT_ID_ENV)
-        client_secret_env = str(config.get('clientSecretEnv') or youtube_auth.CLIENT_SECRET_ENV)
-        token_payload = youtube_auth.exchange_code_for_token(
-            code=code,
-            redirect_uri=request_state.redirect_uri,
-            client_id_env=client_id_env,
-            client_secret_env=client_secret_env,
-        )
-        access_token = str(token_payload.get('access_token') or '')
-        refresh_token = str(token_payload.get('refresh_token') or '')
-        channels = youtube_auth.fetch_my_channels(access_token=access_token) if access_token else {}
-        items = channels.get('items', []) if isinstance(channels, dict) else []
-        first = items[0] if items and isinstance(items[0], dict) else {}
-        snippet = first.get('snippet', {}) if isinstance(first, dict) else {}
-        merged_config = dict(config)
-        if access_token:
-            merged_config['accessToken'] = access_token
-        if refresh_token:
-            merged_config['refreshToken'] = refresh_token
-        merged_config['accessTokenUpdatedAt'] = datetime.now().isoformat(timespec='seconds')
-        expires_in = token_payload.get('expires_in')
-        if expires_in not in (None, ''):
-            merged_config['accessTokenExpiresAt'] = (datetime.now(timezone.utc) + timedelta(seconds=int(expires_in))).isoformat(timespec='seconds')
-        # Capture the refresh-token expiry so we can warn the user before the
-        # 7-day Testing-mode cliff. Apps in `In production` mode omit this
-        # field → non-expiring refresh token.
-        refresh_expires_in = token_payload.get('refresh_token_expires_in')
-        if refresh_expires_in not in (None, '', 0):
-            merged_config['refreshTokenExpiresAt'] = (datetime.now(timezone.utc) + timedelta(seconds=int(refresh_expires_in))).isoformat(timespec='seconds')
-        else:
-            merged_config['refreshTokenExpiresAt'] = ''
-        if first.get('id'):
-            merged_config['channelId'] = first.get('id')
-        if snippet.get('title'):
-            merged_config['channelTitle'] = snippet.get('title')
-        avatar_url = snippet.get('thumbnails', {}).get('default', {}).get('url')
-        if avatar_url:
-            merged_config['avatarUrl'] = avatar_url
-        merged_config['scope'] = str(token_payload.get('scope') or merged_config.get('scope') or ' '.join(request_state.scopes))
-        merged_config['connectedAt'] = merged_config.get('connectedAt') or datetime.now().isoformat(timespec='seconds')
-        updated = token_state.require_saved(token_state.commit_success(
-            account, token_state.credential_changes(account.config or {}, merged_config), db_path=db_path))
-        callback_payload = {
-            'state': state_token,
-            'status': 'ok',
-            'accountId': updated.id,
-            'accountName': updated.account_name,
-            'channelId': merged_config.get('channelId', ''),
-            'channelTitle': merged_config.get('channelTitle', ''),
-            'scope': merged_config.get('scope', ''),
-            'accessTokenExpiresAt': merged_config.get('accessTokenExpiresAt', ''),
-            'accessTokenUpdatedAt': merged_config.get('accessTokenUpdatedAt', ''),
-            'connectedAt': merged_config.get('connectedAt', ''),
-        }
-        youtube_review.complete_oauth_request(
-            state_token,
-            status='completed',
-            result={
-                'state': state_token,
-                'status': 'ok',
-                'accountId': updated.id,
-                'accountName': updated.account_name,
-                'channelId': merged_config.get('channelId', ''),
-                'channelTitle': merged_config.get('channelTitle', ''),
-                'scope': merged_config.get('scope', ''),
-            },
-            db_path=db_path,
-        )
-        account_events.record_event(
-            account_id=updated.id,
-            profile_id=updated.profile_id,
-            platform=updated.platform,
-            account_name=updated.account_name,
-            action='oauth_callback',
-            status='ok',
-            summary=f"YouTube connected: {merged_config.get('channelTitle') or updated.account_name}",
-            metadata={'state': state_token, 'scope': merged_config.get('scope', '')},
-            db_path=db_path,
-        )
-        html = f"""<html><body><script>
-        if (window.opener) {{
-          window.opener.postMessage({{ type: 'sau:youtube-oauth', ok: true, data: {_html_safe_json(callback_payload)} }}, {_oauth_post_message_origin()!r});
-        }}
-        window.close();
-        </script><p>YouTube authorization completed. You may close this window.</p></body></html>"""
-        return Response(html, mimetype='text/html')
-    except Exception as exc:  # noqa: BLE001
-        youtube_review.complete_oauth_request(state_token, status='error', error_text=str(exc), result={'state': state_token, 'error': str(exc)}, db_path=db_path)
-        if request_state.account_id:
-            account_events.record_event(
-                account_id=request_state.account_id,
-                profile_id=request_state.profile_id,
-                platform=profile_registry.PLATFORM_YOUTUBE,
-                account_name=request_state.account_name or '',
-                action='oauth_callback',
-                status='error',
-                summary='YouTube OAuth callback failed',
-                error_text=str(exc),
-                metadata={'state': state_token},
-                db_path=db_path,
-            )
-        return Response(f"<html><body><p>YouTube callback failed: {_html_escape(str(exc))}</p></body></html>", status=500, mimetype='text/html')
+        flow, account = oauth_state.claim(provider, state, db_path=db)
+    except (oauth_state.OAuthStateError, token_state.StaleCredentialUpdate):
+        previous = review.get_oauth_request(state, db_path=db)
+        if previous and previous.status == 'completed':
+            return _oauth_popup(provider, state, previous.result)
+        if previous and previous.status == 'processing':
+            # Another callback owns the exchange. Close without reporting a denial.
+            return Response(_render_oauth_closer(ok=False, message='Confirming authorization in Accounts.'),
+                            mimetype='text/html', headers={'Cache-Control': 'no-store'})
+        return _oauth_popup(provider, state, status=400)
+
+    denied = bool(request.args.get('error'))
+    try:
+        code = str(request.args.get('code') or '').strip()
+        if denied or not code:
+            raise oauth_state.OAuthStateError('Authorization cancelled or code missing')
+        patch = exchange_login(account, flow, code)
+        updated, result = oauth_state.finish(provider, state, patch, db_path=db)
+    except Exception as exc:
+        oauth_state.fail(provider, state, exc, db_path=db)
+        _record_bound_oauth_event(account, action='oauth_callback', status='error', db_path=db, error=exc)
+        return _oauth_popup(provider, state, status=200 if denied else 500)
+
+    _record_bound_oauth_event(updated, action='oauth_callback', status='ok', db_path=db)
+    if provider == 'tiktok':
+        try:
+            _append_tiktok_review_event('callback', result, account_id=account.id,
+                account_name=account.account_name, status='ok', db_path=db)
+        except Exception:
+            logging.getLogger(__name__).warning('TikTok review log unavailable after OAuth completion')
+    return _oauth_popup(provider, state, result)
 
 
 
@@ -2902,7 +2797,7 @@ def twitter_oauth_start():
         if raw_account_id in (None, ''):
             raise ValueError('Please save the Twitter account before connecting OAuth')
         account_id = int(raw_account_id)
-        account = profile_registry.get_account(account_id, db_path=db_path)
+        account = profile_registry.get_account(account_id, workspace_id=_workspace_scope(), db_path=db_path)
         if account.platform != profile_registry.PLATFORM_TWITTER:
             raise ValueError('OAuth connect is only available for Twitter accounts on this route')
         state_token = x_auth.build_state_token()
@@ -2913,16 +2808,7 @@ def twitter_oauth_start():
             redirect_uri=redirect_uri,
             scopes=tuple(str(scope) for scope in scopes),
         )
-        x_review.create_oauth_request(
-            state_token=state_token,
-            profile_id=account.profile_id,
-            account_id=account.id,
-            account_name=account.account_name,
-            redirect_uri=redirect_uri,
-            code_verifier=code_verifier,
-            scopes=[str(scope) for scope in scopes],
-            db_path=db_path,
-        )
+        _bind_short_oauth(account, data, state_token, redirect_uri, scopes, db_path, code_verifier)
         account_events.record_event(
             account_id=account.id,
             profile_id=account.profile_id,
@@ -2936,168 +2822,12 @@ def twitter_oauth_start():
         )
     except Exception as exc:  # noqa: BLE001
         return jsonify({'code': 400, 'msg': str(exc), 'data': None}), 400
-    return jsonify({'code': 200, 'msg': 'ok', 'data': {'authorizeUrl': authorize_url, 'state': state_token}}), 200
+    return _oauth_started(authorize_url, state_token, redirect_uri)
 
 
 @app.route('/oauth/twitter/callback', methods=['GET'])
 def twitter_oauth_callback():
-    db_path = _current_db_path()
-    state_token = str(request.args.get('state', '') or '')
-    code = str(request.args.get('code', '') or '')
-    error = str(request.args.get('error', '') or '')
-    request_state = x_review.get_oauth_request(state_token, db_path=db_path)
-    if not request_state:
-        return Response('Unknown Twitter OAuth state', status=400, mimetype='text/plain')
-
-    if error:
-        x_review.complete_oauth_request(
-            state_token,
-            status='error',
-            error_text=error,
-            result={'state': state_token, 'error': error},
-            db_path=db_path,
-        )
-        if request_state.account_id:
-            account_events.record_event(
-                account_id=request_state.account_id,
-                profile_id=request_state.profile_id,
-                platform=profile_registry.PLATFORM_TWITTER,
-                account_name=request_state.account_name or '',
-                action='oauth_callback',
-                status='error',
-                summary='Twitter OAuth callback failed',
-                error_text=error,
-                metadata={'state': state_token},
-                db_path=db_path,
-            )
-        return Response(
-            f"""<html><body><script>
-            if (window.opener) {{
-              window.opener.postMessage({{ type: 'sau:twitter-oauth', ok: false, error: {_html_safe_json(error)} }}, {_oauth_post_message_origin()!r});
-            }}
-            window.close();
-            </script><p>Twitter authorization failed. You may close this window.</p></body></html>""" ,
-            mimetype='text/html',
-        )
-
-    try:
-        if not request_state.account_id:
-            raise ValueError('Twitter OAuth request is missing accountId')
-        account = profile_registry.get_account(int(request_state.account_id), db_path=db_path)
-        config = dict(account.config or {})
-        token_payload = x_auth.exchange_code_for_token(
-            code=code,
-            redirect_uri=request_state.redirect_uri,
-            code_verifier=request_state.code_verifier,
-        )
-        access_token = str(token_payload.get('access_token') or '').strip()
-        refresh_token = str(token_payload.get('refresh_token') or '').strip()
-        if not access_token:
-            raise ValueError('X OAuth callback returned no access token')
-        if 'offline.access' in request_state.scopes and not refresh_token:
-            raise ValueError('X OAuth callback returned no refresh token for offline.access')
-        user_info = x_auth.fetch_user_info(access_token=access_token)
-        merged_config = dict(config)
-        if access_token:
-            merged_config['accessToken'] = access_token
-        if refresh_token:
-            merged_config['refreshToken'] = refresh_token
-        merged_config['accessTokenUpdatedAt'] = datetime.now(timezone.utc).replace(microsecond=0).isoformat(timespec='seconds')
-        merged_config['tokenType'] = token_payload.get('token_type', 'bearer')
-        expires_in = token_payload.get('expires_in')
-        if expires_in not in (None, ''):
-            merged_config['accessTokenExpiresAt'] = prepared_publishers._token_expiry_from_payload(
-                {'expires_in': expires_in}, 'expires_in'
-            )
-        user_data = user_info.get('data', user_info) if isinstance(user_info, dict) else {}
-        if isinstance(user_data, dict):
-            merged_config['twitterUserId'] = str(user_data.get('id') or merged_config.get('twitterUserId') or '')
-            merged_config['twitterUserName'] = str(user_data.get('username') or merged_config.get('twitterUserName') or '')
-            merged_config['twitterDisplayName'] = str(user_data.get('name') or merged_config.get('twitterDisplayName') or '')
-            if user_data.get('profile_image_url'):
-                merged_config['avatarUrl'] = str(user_data['profile_image_url'])
-        merged_config['scope'] = str(token_payload.get('scope') or merged_config.get('scope') or ' '.join(request_state.scopes))
-        merged_config['connectedAt'] = merged_config.get('connectedAt') or datetime.now().isoformat(timespec='seconds')
-        merged_config['twitterAuthType'] = 'api'
-        # A completed OAuth round-trip is the operator's explicit recovery action.
-        # Clear stale refresh/reconnect backoff only after token exchange and
-        # identity lookup succeeded, otherwise the newly connected account stays
-        # permanently ineligible for automatic refresh.
-        for marker in (
-            '_needsReconnect', '_reconnectAlertedAt', '_maintenanceFailures',
-            '_nextMaintenanceAttemptAt', '_lastMaintenanceError',
-            '_lastMaintenanceAttemptAt',
-        ):
-            merged_config.pop(marker, None)
-        updated = token_state.require_saved(token_state.commit_success(
-            account, token_state.credential_changes(account.config or {}, merged_config), db_path=db_path))
-        callback_payload = {
-            'state': state_token,
-            'status': 'ok',
-            'accountId': updated.id,
-            'accountName': updated.account_name,
-            'twitterUserName': merged_config.get('twitterUserName', ''),
-            'twitterDisplayName': merged_config.get('twitterDisplayName', ''),
-            'twitterUserId': merged_config.get('twitterUserId', ''),
-            'scope': merged_config.get('scope', ''),
-            'accessTokenExpiresAt': merged_config.get('accessTokenExpiresAt', ''),
-            'accessTokenUpdatedAt': merged_config.get('accessTokenUpdatedAt', ''),
-            'connectedAt': merged_config.get('connectedAt', ''),
-            'avatarUrl': merged_config.get('avatarUrl', ''),
-        }
-        x_review.complete_oauth_request(
-            state_token,
-            status='completed',
-            result={
-                'state': state_token,
-                'status': 'ok',
-                'accountId': updated.id,
-                'accountName': updated.account_name,
-                'twitterUserName': merged_config.get('twitterUserName', ''),
-                'scope': merged_config.get('scope', ''),
-            },
-            db_path=db_path,
-        )
-        account_events.record_event(
-            account_id=updated.id,
-            profile_id=updated.profile_id,
-            platform=updated.platform,
-            account_name=updated.account_name,
-            action='oauth_callback',
-            status='ok',
-            summary=f"Twitter connected: @{merged_config.get('twitterUserName') or updated.account_name}",
-            metadata={'state': state_token, 'scope': merged_config.get('scope', '')},
-            db_path=db_path,
-        )
-        html = f"""<html><body><script>
-        if (window.opener) {{
-          window.opener.postMessage({{ type: 'sau:twitter-oauth', ok: true, data: {_html_safe_json(callback_payload)} }}, {_oauth_post_message_origin()!r});
-        }}
-        window.close();
-        </script><p>Twitter authorization completed. You may close this window.</p></body></html>"""
-        return Response(html, mimetype='text/html')
-    except Exception as exc:  # noqa: BLE001
-        x_review.complete_oauth_request(
-            state_token,
-            status='error',
-            error_text=str(exc),
-            result={'state': state_token, 'error': str(exc)},
-            db_path=db_path,
-        )
-        if request_state.account_id:
-            account_events.record_event(
-                account_id=request_state.account_id,
-                profile_id=request_state.profile_id,
-                platform=profile_registry.PLATFORM_TWITTER,
-                account_name=request_state.account_name or '',
-                action='oauth_callback',
-                status='error',
-                summary='Twitter OAuth callback failed',
-                error_text=str(exc),
-                metadata={'state': state_token},
-                db_path=db_path,
-            )
-        return Response(f"<html><body><p>Twitter callback failed: {_html_escape(str(exc))}</p></body></html>", status=500, mimetype='text/html')
+    return _complete_short_oauth('twitter', x_review)
 
 
 def _default_scopes_for_platform(platform: str) -> list[str]:
@@ -3278,6 +3008,9 @@ def tiktok_oauth_start():
     db_path = _current_db_path()
     try:
         data = _read_json_body()
+        account = profile_registry.get_account(int(data.get('accountId') or 0), workspace_id=_workspace_scope(), db_path=db_path)
+        if account.platform != 'tiktok':
+            raise ValueError('Please select a TikTok account')
         state_token = tiktok_auth.build_state_token()
         redirect_uri = str(data.get('redirectUri') or _tiktok_callback_base_url() or tiktok_auth.default_redirect_uri()).strip()
         scopes = data.get('scopes') if isinstance(data.get('scopes'), list) and data.get('scopes') else list(tiktok_auth.DEFAULT_SCOPES)
@@ -3286,15 +3019,8 @@ def tiktok_oauth_start():
             redirect_uri=redirect_uri,
             scopes=tuple(str(scope) for scope in scopes),
         )
-        tiktok_review.create_oauth_request(
-            state_token=state_token,
-            profile_id=int(data.get('profileId')) if data.get('profileId') not in (None, '') else None,
-            account_id=int(data.get('accountId')) if data.get('accountId') not in (None, '') else None,
-            account_name=data.get('accountName'),
-            redirect_uri=redirect_uri,
-            scopes=[str(scope) for scope in scopes],
-            db_path=db_path,
-        )
+        _bind_short_oauth(account, data, state_token, redirect_uri, scopes, db_path)
+        data.update(accountName=account.account_name, profileId=account.profile_id, accountId=account.id)
         _append_tiktok_review_event(
             'start',
             {
@@ -3323,193 +3049,12 @@ def tiktok_oauth_start():
             )
     except Exception as exc:  # noqa: BLE001
         return jsonify({'code': 400, 'msg': str(exc), 'data': None}), 400
-    return jsonify({'code': 200, 'msg': 'ok', 'data': {'authorizeUrl': authorize_url, 'state': state_token}}), 200
+    return _oauth_started(authorize_url, state_token, redirect_uri)
 
 
 @app.route('/oauth/tiktok/callback', methods=['GET'])
 def tiktok_oauth_callback():
-    db_path = _current_db_path()
-    state_token = str(request.args.get('state', '') or '')
-    code = str(request.args.get('code', '') or '')
-    error = str(request.args.get('error', '') or '')
-    request_state = tiktok_review.get_oauth_request(state_token, db_path=db_path)
-    if not request_state:
-        return Response('Unknown TikTok OAuth state', status=400, mimetype='text/plain')
-
-    # Idempotency: if already completed (duplicate callback), return stored result
-    if request_state.status == 'completed' and request_state.result:
-        result = request_state.result
-        html = f"""<html><body><script>
-        if (window.opener) {{
-          window.opener.postMessage({{ type: 'sau:tiktok-oauth', ok: true, data: {_html_safe_json(result)} }}, {_oauth_post_message_origin()!r});
-        }}
-        window.close();
-        </script><p>TikTok authorization completed. You may close this window.</p></body></html>"""
-        return Response(html, mimetype='text/html')
-
-    if error:
-        tiktok_review.complete_oauth_request(
-            state_token,
-            status='error',
-            error_text=error,
-            result={'state': state_token, 'error': error},
-            db_path=db_path,
-        )
-        _append_tiktok_review_event(
-            'callback',
-            {
-                'state': state_token,
-                'status': 'error',
-                'error': error,
-            },
-            account_id=request_state.account_id,
-            account_name=request_state.account_name,
-            status='error',
-            db_path=db_path,
-        )
-        if request_state.account_id:
-            account_events.record_event(
-                account_id=int(request_state.account_id),
-                profile_id=request_state.profile_id,
-                platform=profile_registry.PLATFORM_TIKTOK,
-                account_name=request_state.account_name,
-                action='oauth_callback',
-                status='error',
-                summary=f"TikTok OAuth error: {error[:100]}",
-                metadata={'state': state_token, 'error': error},
-                db_path=db_path,
-            )
-        return Response(
-            f"""<html><body><script>
-            if (window.opener) {{
-              window.opener.postMessage({{ type: 'sau:tiktok-oauth', ok: false, error: {_html_safe_json(error)} }}, {_oauth_post_message_origin()!r});
-            }}
-            window.close();
-            </script><p>TikTok authorization failed. You may close this window.</p></body></html>""" ,
-            mimetype='text/html',
-        )
-
-    try:
-        account_id = request_state.account_id
-        account = profile_registry.get_account(int(account_id), db_path=db_path) if account_id else None
-        token_payload = tiktok_auth.exchange_code_for_token(
-            code=code,
-            redirect_uri=request_state.redirect_uri,
-        )
-        if not isinstance(token_payload, dict):
-            token_payload = {}
-        access_token = str(token_payload.get('access_token') or '')
-        refresh_token = str(token_payload.get('refresh_token') or '')
-        user_info = tiktok_auth.fetch_user_info(access_token=access_token) if access_token else {}
-        if not isinstance(user_info, dict):
-            user_info = {}
-        if account_id:
-            merged_config = dict(account.config or {})
-            merged_config = prepared_publishers._apply_tiktok_token_payload(merged_config, token_payload, user_info)
-            merged_config.update({
-                'openId': token_payload.get('open_id') or user_info.get('data', {}).get('user', {}).get('open_id') or merged_config.get('openId') or '',
-                'scope': token_payload.get('scope') or ','.join(request_state.scopes),
-                'connectedAt': merged_config.get('connectedAt') or datetime.now().isoformat(timespec='seconds'),
-            })
-            token_state.require_saved(token_state.commit_success(
-                account, token_state.credential_changes(account.config or {}, merged_config), db_path=db_path))
-        callback_payload = {
-            'state': state_token,
-            'status': 'ok',
-            'accountId': account_id,
-            'accountName': request_state.account_name,
-            'accessToken': access_token,
-            'refreshToken': refresh_token,
-            'openId': token_payload.get('open_id') or user_info.get('data', {}).get('user', {}).get('open_id') or '',
-            'scope': token_payload.get('scope') or ','.join(request_state.scopes),
-            'displayName': user_info.get('data', {}).get('user', {}).get('display_name') or '',
-            'avatarUrl': user_info.get('data', {}).get('user', {}).get('avatar_url') or '',
-            'accessTokenExpiresAt': merged_config.get('accessTokenExpiresAt', '') if account_id else '',
-            'refreshTokenExpiresAt': merged_config.get('refreshTokenExpiresAt', '') if account_id else '',
-            'accessTokenUpdatedAt': merged_config.get('accessTokenUpdatedAt', '') if account_id else '',
-            'connectedAt': merged_config.get('connectedAt', '') if account_id else '',
-        }
-        persisted_callback_payload = {
-            'state': state_token,
-            'status': 'ok',
-            'accountId': account_id,
-            'accountName': request_state.account_name,
-            'openId': callback_payload['openId'],
-            'scope': callback_payload['scope'],
-            'displayName': callback_payload['displayName'],
-            'avatarUrl': callback_payload['avatarUrl'],
-        }
-        tiktok_review.complete_oauth_request(
-            state_token,
-            status='completed',
-            result=callback_payload,
-            db_path=db_path,
-        )
-        _append_tiktok_review_event(
-            'callback',
-            persisted_callback_payload,
-            account_id=account_id,
-            account_name=request_state.account_name,
-            status='ok',
-            db_path=db_path,
-        )
-        if account_id:
-            account_events.record_event(
-                account_id=int(account_id),
-                profile_id=request_state.profile_id,
-                platform=profile_registry.PLATFORM_TIKTOK,
-                account_name=request_state.account_name,
-                action='oauth_callback',
-                status='ok',
-                summary=f"TikTok connected: {callback_payload.get('displayName') or request_state.account_name}",
-                metadata={'state': state_token, 'openId': callback_payload.get('openId', ''), 'scope': callback_payload.get('scope', '')},
-                db_path=db_path,
-            )
-        html = f"""<html><body><script>
-        if (window.opener) {{
-          window.opener.postMessage({{ type: 'sau:tiktok-oauth', ok: true, data: {_html_safe_json(callback_payload)} }}, {_oauth_post_message_origin()!r});
-        }}
-        window.close();
-        </script><p>TikTok authorization completed. You may close this window.</p></body></html>"""
-        return Response(html, mimetype='text/html')
-    except Exception as exc:  # noqa: BLE001
-        logging.getLogger(__name__).exception("TikTok OAuth callback failed for state=%s", state_token)
-        tiktok_review.complete_oauth_request(
-            state_token,
-            status='error',
-            error_text=str(exc),
-            result={'state': state_token, 'error': str(exc)},
-            db_path=db_path,
-        )
-        _append_tiktok_review_event(
-            'callback',
-            {
-                'state': state_token,
-                'status': 'error',
-                'error': str(exc),
-            },
-            account_id=request_state.account_id if request_state else None,
-            account_name=request_state.account_name if request_state else None,
-            status='error',
-            db_path=db_path,
-        )
-        if request_state and request_state.account_id:
-            account_events.record_event(
-                account_id=int(request_state.account_id),
-                profile_id=request_state.profile_id,
-                platform=profile_registry.PLATFORM_TIKTOK,
-                account_name=request_state.account_name,
-                action='oauth_callback',
-                status='error',
-                summary=f"TikTok OAuth failed: {str(exc)[:100]}",
-                metadata={'state': state_token, 'error': str(exc)},
-                db_path=db_path,
-            )
-        return Response(
-            f"<html><body><p>TikTok callback failed: {_html_escape(str(exc))}</p></body></html>",
-            status=500,
-            mimetype='text/html',
-        )
+    return _complete_short_oauth('tiktok', tiktok_review)
 
 
 @app.route('/webhooks/tiktok', methods=['GET', 'POST'])
@@ -4004,7 +3549,7 @@ def jobs_target_reschedule(target_id):
     schedule_at = data["scheduleAt"].strip()
     try:
         target = job_runtime.reschedule_target(
-            target_id, schedule_at,
+            target_id, schedule_at, enforce_window=True,
             workspace_id=_workspace_scope(), db_path=_current_db_path())
     except LookupError:
         return jsonify({"code": 404, "msg": "Target not found", "data": None}), 404
@@ -4071,24 +3616,41 @@ def jobs_schedule_shift():
     """
     from myUtils import schedule_shift
 
-    data = request.get_json(silent=True) or {}
-    scope_data = data.get("scope") if isinstance(data.get("scope"), dict) else data
+    data = request.get_json(silent=True)
+    if not isinstance(data, dict) or not isinstance(data.get('scope', {}), dict):
+        return jsonify({'code': 400, 'msg': 'Expected a JSON object and valid scope', 'data': None}), 400
+    scope_data = data.get('scope', data)
 
-    def _opt_int(value):
-        if value in (None, ""):
-            return None
+    def positive(value):
+        if type(value) not in (int, str) or not str(value).isascii() or not str(value).isdigit() or not 0 < int(value) < 2**63:
+            raise ValueError('Expected a positive integer')
         return int(value)
 
     try:
-        days = int(data.get("days", schedule_shift.DEFAULT_SHIFT_DAYS))
-        if days < 1:
-            raise ValueError("days must be >= 1")
-        profile_id = _opt_int(scope_data.get("profileId"))
-        campaign_id = _opt_int(scope_data.get("campaignId"))
-        raw_accounts = scope_data.get("accountIds") or scope_data.get("account_ids") or []
-        if isinstance(raw_accounts, (int, str)):
-            raw_accounts = [raw_accounts]
-        account_ids = tuple(int(a) for a in raw_accounts)
+        if type(data.get('apply', False)) is not bool or any(type(obj.get('includeTerminal', False)) is not bool for obj in (data, scope_data)):
+            raise ValueError('apply and includeTerminal require booleans')
+        if 'scope' in data and set(data) - {'scope', 'days', 'apply', 'includeTerminal'}:
+            raise ValueError('Put all filters inside scope')
+        allowed = {'profileId', 'platform', 'accountIds', 'account_ids', 'campaignId', 'statuses', 'status', 'from', 'to', 'includeTerminal'}
+        if set(scope_data) - allowed - ({'days', 'apply'} if scope_data is data else set()):
+            raise ValueError('Unknown scope filter')
+        days = positive(data.get('days', schedule_shift.DEFAULT_SHIFT_DAYS))
+        profile_id = positive(scope_data['profileId']) if 'profileId' in scope_data else None
+        campaign_id = positive(scope_data['campaignId']) if 'campaignId' in scope_data else None
+        account_ids = ()
+        if 'accountIds' in scope_data or 'account_ids' in scope_data:
+            if 'accountIds' in scope_data and 'account_ids' in scope_data:
+                raise ValueError('Duplicate account selection')
+            raw = scope_data.get('accountIds', scope_data.get('account_ids'))
+            account_ids = tuple(positive(a) for a in (raw if isinstance(raw, list) else [raw]))
+            if not account_ids:
+                raise ValueError('Select at least one account')
+        for key in ('from', 'to', 'platform'):
+            if key in scope_data and (not isinstance(scope_data[key], str) or not scope_data[key].strip()):
+                raise ValueError('Empty scope filter')
+        for key in ('from', 'to'):
+            if key in scope_data and len(scope_data[key]) != 10:
+                raise ValueError('Expected YYYY-MM-DD')
     except (TypeError, ValueError) as exc:
         return jsonify({"code": 400, "msg": f"invalid shift scope: {exc}",
                         "data": None}), 400
@@ -4103,17 +3665,24 @@ def jobs_schedule_shift():
         if (raw_from and start_date is None) or (raw_to and end_date is None):
             return jsonify({"code": 400, "msg": "from/to must be YYYY-MM-DD",
                             "data": None}), 400
-        start_at, end_at = schedule_shift.local_date_range_to_utc(
-            start_date, end_date, tz
-        )
+        try:
+            if start_date and end_date and start_date > end_date:
+                raise ValueError()
+            start_at, end_at = schedule_shift.local_date_range_to_utc(start_date, end_date, tz)
+        except (ValueError, OverflowError):
+            return jsonify({'code': 400, 'msg': 'Invalid date range', 'data': None}), 400
 
-    raw_statuses = scope_data.get("statuses") or scope_data.get("status")
+    raw_statuses = scope_data.get('statuses', scope_data.get('status'))
     if isinstance(raw_statuses, str):
         statuses = tuple(s.strip() for s in raw_statuses.split(",") if s.strip())
     elif isinstance(raw_statuses, list):
         statuses = tuple(str(s).strip() for s in raw_statuses if str(s).strip())
-    else:
+    elif 'status' not in scope_data and 'statuses' not in scope_data:
         statuses = schedule_shift.DEFAULT_STATUSES
+    else:
+        statuses = ()
+    if not statuses or ('status' in scope_data and 'statuses' in scope_data):
+        return jsonify({'code': 400, 'msg': 'Invalid status selection', 'data': None}), 400
 
     scope = schedule_shift.ShiftScope(
         profile_id=profile_id,
@@ -4132,10 +3701,11 @@ def jobs_schedule_shift():
         days=days,
         scope=scope,
         operator_tz=tz,
+        enforce_window=True,
         workspace_id=_workspace_scope(),
     )
     try:
-        if bool(data.get("apply")):
+        if data.get('apply') is True:
             result = schedule_shift.apply_shift(**common, backup=True)
             plan = result.plan
             summary = result.summary()
@@ -4144,7 +3714,7 @@ def jobs_schedule_shift():
             plan = schedule_shift.plan_shift(**common)
             summary = plan.summary()
             mode = "dry-run"
-    except ValueError as exc:
+    except (ValueError, OverflowError) as exc:
         return jsonify({"code": 400, "msg": str(exc), "data": None}), 400
 
     return jsonify({
@@ -4609,7 +4179,7 @@ def _maybe_start_tg_review_poller() -> None:
         job_runtime.cancel_target(target_id, db_path=_current_db_path())
 
     def _reschedule(target_id: int, when: str) -> None:
-        job_runtime.reschedule_target(target_id, when, db_path=_current_db_path())
+        job_runtime.reschedule_target(target_id, when, db_path=_current_db_path(), enforce_window=True)
 
     try:
         tg_review.start_poller(
@@ -6597,9 +6167,21 @@ def analytics_thumbnail_proxy(platform_video_id):
     db_path = _current_db_path()
     try:
         import requests as _requests
-        from myUtils import tiktok_auth
         from myUtils import do_spaces
         from myUtils import analytics_store
+        # Resolve the owning account before cache lookup. A thumbnail read
+        # must never rotate a grant or borrow another account's credentials.
+        with analytics_store._connect(db_path) as conn:
+            owner = conn.execute("SELECT account_id,thumbnail_url FROM video_analytics_videos "
+                                 "WHERE platform='tiktok' AND platform_video_id=?", (platform_video_id,)).fetchone()
+        if not owner:
+            return '', 404
+        try:
+            account = profile_registry.get_account(owner['account_id'], workspace_id=_workspace_scope(), db_path=db_path)
+        except LookupError:
+            return '', 404
+        if not account.enabled or account.platform != 'tiktok':
+            return '', 404
 
         # 1. Check DO Spaces cache first
         for ext in ('.webp', '.jpg'):
@@ -6609,7 +6191,7 @@ def analytics_thumbnail_proxy(platform_video_id):
                 return redirect(do_spaces.cdn_url(key))
 
         # 2. Check DB for stored thumbnail URL from prior sync
-        stored_url = analytics_store.get_video_thumbnail(platform_video_id, db_path=db_path)
+        stored_url = owner['thumbnail_url']
         if stored_url:
             if do_spaces.DO_SPACES_CDN_URL and stored_url.startswith(do_spaces.DO_SPACES_CDN_URL):
                 logging.getLogger(__name__).info("Thumbnail found in DB (DO Spaces CDN) for %s", platform_video_id)
@@ -6617,29 +6199,11 @@ def analytics_thumbnail_proxy(platform_video_id):
             # Stored URL is an external TikTok CDN URL — use as fallback below
 
         # 3. Try fetching a fresh URL from TikTok API
-        from myUtils.profiles import list_accounts
-        accounts = list_accounts(enabled=True, db_path=db_path)
-        tiktok_accounts = [a for a in accounts if a.platform == 'tiktok']
-        if not tiktok_accounts:
-            logging.getLogger(__name__).warning("Thumbnail proxy: no TikTok accounts found")
+        config = account.config or {}
+        access_token = prepared_publishers._config_value(config, 'accessToken')
+        expiry = token_state.parse_time(config.get('accessTokenExpiresAt'))
+        if not access_token or config.get('_needsReconnect') or (expiry and expiry <= token_state.utc_now()):
             return redirect(stored_url) if stored_url else ('', 404)
-
-        config = dict(tiktok_accounts[0].config or {})
-        refresh_token = str(config.get('refreshToken') or '').strip()
-        if not refresh_token:
-            logging.getLogger(__name__).warning("Thumbnail proxy: no refresh token for TikTok account")
-            return redirect(stored_url) if stored_url else ('', 404)
-
-        try:
-            data = tiktok_auth.refresh_access_token(refresh_token=refresh_token)
-        except Exception as exc:
-            logging.getLogger(__name__).warning("Thumbnail proxy: token refresh failed: %s", exc)
-            return redirect(stored_url) if stored_url else ('', 502)
-
-        access_token = str(data.get('access_token') or '').strip()
-        if not access_token:
-            logging.getLogger(__name__).warning("Thumbnail proxy: token refresh returned empty access_token")
-            return redirect(stored_url) if stored_url else ('', 502)
 
         resp = _requests.post(
             'https://open.tiktokapis.com/v2/video/query/',
@@ -6666,11 +6230,10 @@ def analytics_thumbnail_proxy(platform_video_id):
             logging.getLogger(__name__).warning("Thumbnail proxy: empty cover_image_url for %s", platform_video_id)
             return redirect(stored_url) if stored_url else ('', 404)
 
-        # 4. Try to download with auth header and cache in DO Spaces
+        # 4. The signed CDN URL is not an OAuth API endpoint.
         try:
             img_resp = _requests.get(
                 fresh_url,
-                headers={'Authorization': f'Bearer {access_token}'},
                 timeout=15,
             )
             if img_resp.ok and len(img_resp.content) > 1000:

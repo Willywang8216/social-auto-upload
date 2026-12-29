@@ -1,4 +1,4 @@
-"""Single-use Meta/Threads OAuth transitions on the existing SQLite tables.
+"""Single-use OAuth transitions on the existing SQLite tables.
 
 Only server-verified candidates live in result_json (encrypted with the same
 serializer as account config). The browser submits state + candidate ID, never
@@ -13,7 +13,7 @@ from types import SimpleNamespace
 from myUtils import config_crypto, profiles, token_state
 
 OAUTH_TTL_SECONDS = 15 * 60
-_TABLES = {'meta': 'meta_oauth_requests', 'threads': 'threads_oauth_requests'}
+_TABLES = {p: f'{p}_oauth_requests' for p in ('meta', 'threads', 'youtube', 'twitter', 'tiktok')}
 PENDING_STATUSES = ('pending_page_selection', 'pending_ig_selection')
 
 
@@ -65,9 +65,9 @@ def _bound_account(conn, state, *, authorize=False, workspace_id=None, principal
     return account
 
 
-def create(provider, account, *, state_token, redirect_uri, scopes, db_path, principal_id=None):
+def create(provider, account, *, state_token, redirect_uri, scopes, db_path, principal_id=None, code_verifier=None):
     table = _table(provider)
-    if account.platform not in ({'facebook', 'instagram'} if provider == 'meta' else {'threads'}):
+    if account.platform not in ({'facebook', 'instagram'} if provider == 'meta' else {provider}):
         raise OAuthStateError('OAuth target platform mismatch')
     with profiles._connect(db_path) as conn:
         conn.execute('BEGIN IMMEDIATE')
@@ -90,6 +90,11 @@ def create(provider, account, *, state_token, redirect_uri, scopes, db_path, pri
         if provider == 'meta':
             columns.append('platform')
             values.append(account.platform)
+        if provider == 'twitter':
+            if not code_verifier:
+                raise OAuthStateError('X authorization requires a code verifier')
+            columns.append('code_verifier')
+            values.append(code_verifier)
         conn.execute(f"INSERT INTO {table} ({', '.join(columns)}) VALUES ({', '.join('?' for _ in values)})", values)
         conn.commit()
 
@@ -99,6 +104,19 @@ def claim(provider, state_token, *, db_path):
     with profiles._connect(db_path) as conn:
         conn.execute('BEGIN IMMEDIATE')
         state = _read_locked(conn, provider, state_token, ('started',))
+        # In-flight requests issued by the previous single-operator release
+        # have no binding. Only accept them inside the original 15 minute TTL,
+        # with exact profile/platform and no tenant. Bind before provider I/O.
+        if provider in {'twitter', 'tiktok', 'youtube'} and not state.result:
+            row = conn.execute('SELECT * FROM accounts WHERE id=? AND profile_id=? AND platform=? '
+                               'AND workspace_id IS NULL', (state.account_id, state.profile_id, provider)).fetchone()
+            if not row:
+                raise OAuthStateError('Unbound OAuth request; reconnect from Accounts')
+            old = profiles._row_to_account(row)
+            state.result = {'binding': {'accountId': old.id, 'profileId': old.profile_id,
+                'workspaceId': None, 'platform': provider, 'fingerprint': token_state.fingerprint(old)}}
+            conn.execute(f'UPDATE {_table(provider)} SET result_json=? WHERE state_token=?',
+                         (_encode(state.result), state_token))
         account = _bound_account(conn, state)
         conn.execute(f"UPDATE {_table(provider)} SET status = 'processing' WHERE state_token = ?", (state_token,))
         conn.commit()
@@ -133,7 +151,8 @@ def public_result(account, state_token):
               'profileId': account.profile_id, 'platform': account.platform,
               'accountName': account.account_name}
     for key in ('pageId', 'facebookPageName', 'igUserId', 'instagramUserName',
-                'threadUserId', 'threadsUserName', 'avatarUrl'):
+                'threadUserId', 'threadsUserName', 'avatarUrl', 'channelId', 'channelTitle',
+                'twitterUserName', 'openId', 'displayName'):
         if cfg.get(key):
             result[key] = cfg[key]
     return result

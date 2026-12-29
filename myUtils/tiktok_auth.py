@@ -137,16 +137,16 @@ def refresh_access_token(*, refresh_token: str, session=None) -> dict[str, Any]:
             "grant_type": "refresh_token",
             "refresh_token": refresh_token,
         },
-        timeout=120,
+        timeout=30,
     )
-    response.raise_for_status()
+    from myUtils import token_state
     payload = response.json()
-    # TikTok v2 wraps tokens in "data" and always includes "error" with code="ok" on success
-    error_obj = payload.get("error") or {}
-    error_code = str(error_obj.get("code") or payload.get("error") or "").strip().lower()
-    if error_code and error_code != "ok":
-        raise TikTokOAuthError(str(error_obj.get("message") or payload.get("error_description") or error_code))
-    return payload.get("data") or payload
+    error = payload.get('error')
+    code = error.get('code') if isinstance(error, dict) else error
+    if error and str(code).lower() != 'ok':
+        raise token_state.provider_error(error, status_code=getattr(response, 'status_code', None))
+    response.raise_for_status()
+    return payload.get('data') or payload
 
 
 def fetch_user_info(
@@ -160,7 +160,7 @@ def fetch_user_info(
         TIKTOK_USER_INFO_URL,
         headers={"Authorization": f"Bearer {access_token}"},
         params={"fields": ",".join(fields)},
-        timeout=120,
+        timeout=30,
     )
     response.raise_for_status()
     payload = response.json()

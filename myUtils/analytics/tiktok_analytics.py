@@ -11,25 +11,13 @@ from typing import Any
 
 import requests
 
-from myUtils import tiktok_auth
+from myUtils import token_state
 from myUtils.analytics.base import compute_engagement_rate
 
 logger = logging.getLogger(__name__)
 
 TIKTok_VIDEO_LIST_URL = "https://open.tiktokapis.com/v2/video/list/"
 TIKTok_VIDEO_QUERY_URL = "https://open.tiktokapis.com/v2/video/query/"
-
-
-def _refresh_token(config: dict[str, Any], session: requests.Session) -> str:
-    """Refresh TikTok access token using tiktok_auth (reads credentials from env vars)."""
-    refresh_token = str(config.get("refreshToken") or "").strip()
-    if not refresh_token:
-        raise ValueError("TikTok analytics requires refreshToken in account config")
-    data = tiktok_auth.refresh_access_token(refresh_token=refresh_token, session=session)
-    access_token = str(data.get("access_token") or "").strip()
-    if not access_token:
-        raise ValueError("TikTok token refresh did not return access_token")
-    return access_token
 
 
 def list_videos(
@@ -186,7 +174,10 @@ def sync_tiktok_account(
     if session is None:
         session = requests.Session()
 
-    access_token = _refresh_token(config, session)
+    access_token = str(config.get('accessToken') or '').strip()
+    expiry = token_state.parse_time(config.get('accessTokenExpiresAt'))
+    if not access_token or (expiry and expiry <= token_state.utc_now()):
+        raise ValueError('TikTok access token unavailable; wait for renewal or reconnect in Accounts')
     raw_videos = list_videos(access_token, session, max_results=max_videos)
 
     if not raw_videos:

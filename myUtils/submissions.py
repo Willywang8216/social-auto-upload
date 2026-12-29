@@ -116,6 +116,11 @@ def _validate_schedule(schedule, *, now=None):
     if schedule.get('startAt') and schedule.get('scheduledAt'):
         raise ValueError('Choose one schedule time')
     when = publish_orchestrator._resolve_base_time(schedule)
+    validate_schedule_window(when, now=now)
+
+
+def validate_schedule_window(when, *, now=None):
+    """New submissions and operator edits share the same naive UTC bounds."""
     now = now or datetime.now(timezone.utc).replace(tzinfo=None)
     if when is None or when <= now:
         raise ValueError('Scheduled publication requires a valid future time')

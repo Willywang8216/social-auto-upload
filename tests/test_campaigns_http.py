@@ -644,10 +644,11 @@ class CampaignApiTests(unittest.TestCase):
             },
         )
         account_id = account_response.get_json()['data']['id']
+        self.enterContext(patch.dict('os.environ', {'YT_REFRESH_TOKEN': 'synthetic-refresh'}))
         with patch.object(self.sau_backend.prepared_publishers, 'refresh_youtube_access_token', return_value={
             'access_token': 'yt-token',
             'expires_in': 3600,
-            'channel': {'items': [{'snippet': {'title': 'Demo Channel'}}]},
+            'channel': {'items': [{'id': 'UC123', 'snippet': {'title': 'Demo Channel'}}]},
         }):
             response = self.client.post(f'/accounts/{account_id}/refresh-token')
         self.assertEqual(response.status_code, 200)

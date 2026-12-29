@@ -23,62 +23,53 @@ DO_SPACES_CDN_PREFIX = do_spaces.DO_SPACES_CDN_URL
 SUPPORTED_PLATFORMS = {"youtube", "tiktok", "facebook", "instagram", "threads"}
 
 
+def _read_config(account):
+    """Readers never compete with the worker for single-use credentials."""
+    from myUtils import prepared_publishers, token_state
+    cfg = dict(account.config or {})
+    if not account.enabled or cfg.get('_needsReconnect'):
+        raise ValueError('Account disabled or requires reconnect')
+    expiry = token_state.parse_time(cfg.get('accessTokenExpiresAt'))
+    if cfg.get('accessTokenExpiryMode') != 'never' and expiry and expiry <= token_state.utc_now():
+        raise ValueError('Access token expired; wait for renewal or reconnect in Accounts')
+    cfg['accessToken'] = prepared_publishers._config_value(cfg, 'accessToken')
+    return cfg
+
+
 def _sync_youtube(account: Account, db_path: Path, session: requests.Session) -> int:
     from myUtils.analytics.youtube_analytics import sync_youtube_account
-    config = account.config or {}
+    config = _read_config(account)
     videos = sync_youtube_account(config, session)
     return _store_videos(account, videos, db_path)
 
 
 def _sync_tiktok(account: Account, db_path: Path, session: requests.Session) -> int:
     from myUtils.analytics.tiktok_analytics import sync_tiktok_account
-    from myUtils import tiktok_auth
-    config = account.config or {}
+    # Analytics is a reader: only the maintenance/publish paths may rotate
+    # grants. Never send a platform bearer token to a thumbnail CDN.
+    config = _read_config(account)
     videos = sync_tiktok_account(config, session)
-    # TikTok CDN requires Authorization header — get access token for thumbnail downloads
-    refresh_token = str(config.get("refreshToken") or "").strip()
-    auth_headers = {}
-    if refresh_token:
-        try:
-            data = tiktok_auth.refresh_access_token(refresh_token=refresh_token, session=session)
-            at = str(data.get("access_token") or "").strip()
-            if at:
-                auth_headers = {"Authorization": f"Bearer {at}"}
-        except Exception:
-            pass
-    return _store_videos(account, videos, db_path, auth_headers=auth_headers)
+    return _store_videos(account, videos, db_path)
 
 
 def _sync_facebook(account: Account, db_path: Path, session: requests.Session) -> int:
     from myUtils.analytics.facebook_analytics import sync_facebook_account
-    config = account.config or {}
+    config = _read_config(account)
     videos = sync_facebook_account(config, session)
-    # Save refreshed token back to DB
-    if config != (account.config or {}):
-        from myUtils import profiles as profile_registry
-        profile_registry.update_account(account.id, config=config, db_path=db_path)
     return _store_videos(account, videos, db_path)
 
 
 def _sync_instagram(account: Account, db_path: Path, session: requests.Session) -> int:
     from myUtils.analytics.instagram_analytics import sync_instagram_account
-    config = account.config or {}
+    config = _read_config(account)
     videos = sync_instagram_account(config, session)
-    # Save refreshed token back to DB
-    if config != (account.config or {}):
-        from myUtils import profiles as profile_registry
-        profile_registry.update_account(account.id, config=config, db_path=db_path)
     return _store_videos(account, videos, db_path)
 
 
 def _sync_threads(account: Account, db_path: Path, session: requests.Session) -> int:
     from myUtils.analytics.threads_analytics import sync_threads_account
-    config = account.config or {}
+    config = _read_config(account)
     videos = sync_threads_account(config, session)
-    # Save refreshed token back to DB
-    if config != (account.config or {}):
-        from myUtils import profiles as profile_registry
-        profile_registry.update_account(account.id, config=config, db_path=db_path)
     return _store_videos(account, videos, db_path)
 
 

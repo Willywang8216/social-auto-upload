@@ -72,7 +72,7 @@ def parse_time(value) -> datetime | None:
     try:
         parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
         return parsed.replace(tzinfo=timezone.utc) if parsed.tzinfo is None else parsed.astimezone(timezone.utc)
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
 
 
@@ -89,7 +89,7 @@ def provider_error(error, *, status_code=None, invalid=False) -> CredentialError
     code = data.get("code") or data.get("error")
     subcode = data.get("error_subcode", data.get("subcode"))
     code_text = str(code or "")
-    transient = data.get("is_transient") is True or status_code == 429 or (
+    transient = data.get("is_transient") is True or status_code in (408, 425, 429) or (
         isinstance(status_code, int) and status_code >= 500
     ) or code_text in {"1", "2", "4", "17", "32", "341", "613"}
     configuration = code_text in {
@@ -110,6 +110,13 @@ def provider_error(error, *, status_code=None, invalid=False) -> CredentialError
               "permission": "Provider rejected the required permissions; reconnect required",
               "credential": "Provider rejected the credential; reconnect required",
               "unknown": "Provider validation failed; credential validity is unknown"}[kind]
+    # Some endpoints put an entire error description (including submitted
+    # credentials) in `error`. Never retain it as a diagnostic code.
+    if not (code_text.isdecimal() and len(code_text) <= 10 or configuration or code_text in {
+            'invalid_grant', 'invalid_token', 'refresh_token_revoked', 'access_denied'}):
+        code = None
+    if not (str(subcode).isdecimal() and len(str(subcode)) <= 10):
+        subcode = None
     if code is not None:
         reason += f" (code {str(code)[:40]}"
         if subcode is not None:
@@ -229,6 +236,10 @@ def _merge_locked(conn, *, account_id: int, expected: str, changes: dict | None 
         cfg["_nativeCredentialCheckedAt"] = now
         cfg["_lastTokenSelfCheckAt"] = now
     elif failure is not None:
+        # The grant may rotate a single-use refresh token before the profile
+        # check fails. Invalidate old snapshots without claiming verification.
+        if credentials_changed:
+            cfg['_credentialRevision'] = _count(cfg.get('_credentialRevision')) + 1
         should_alert = bool(failure['terminal'] and not cfg.get('_reconnectAlertedAt'))
         previous_error = cfg.get('_nativeCredentialError')
         keep_configuration = (failure["kind"] in {"transient", "unknown"}
@@ -292,14 +303,19 @@ def commit_validation(account, changes: dict, *, db_path, expected: str | None =
 
 
 def commit_failure(account, exc: Exception, *, db_path, self_check=False,
-                   backoff_base=1800, backoff_cap=21600, alert_state=None):
+                   backoff_base=1800, backoff_cap=21600, alert_state=None, rotation=None):
     from myUtils import profiles
     if isinstance(exc, StaleCredentialUpdate):
         return None
+    failure = classify_failure(exc)
+    if failure['terminal'] or failure['kind'] == 'identity':
+        rotation = None
+    if rotation and set(rotation) - {'refreshToken', 'refreshTokenExpiresAt', 'refreshTokenUpdatedAt'}:
+        raise ValueError('Only a rotated refresh credential may accompany a failed check')
     with profiles._connect(db_path) as conn:
         conn.execute("BEGIN IMMEDIATE")
         updated = _merge_locked(conn, account_id=account.id, expected=fingerprint(account),
-                                failure=classify_failure(exc), self_check=self_check,
+                                failure=failure, changes=rotation, self_check=self_check,
                                 backoff_base=backoff_base, backoff_cap=backoff_cap, alert_state=alert_state)
         conn.commit()
     return updated

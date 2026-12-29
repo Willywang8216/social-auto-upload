@@ -239,7 +239,11 @@ class JobsHttpTests(unittest.TestCase):
         with closing(sqlite3.connect(self.db_path)) as conn, conn:
             conn.execute("UPDATE publish_job_targets SET checkpoint_json=?,attempts=2,last_error='preflight' WHERE id=?",
                          (json.dumps(checkpoint), target.id))
-        response = self.client.post(f"/jobs/targets/{target.id}/reschedule", json={"scheduleAt": "2100-01-01T00:00:00Z"})
+        with patch.object(self._job_runtime, '_now_iso', return_value='2099-12-15T00:00:00'):
+            url = f'/jobs/targets/{target.id}/reschedule'
+            refused = self.client.post(url, json={'scheduleAt': '2101-01-01T00:00:00Z'})
+            self.assertEqual(refused.status_code, 400)
+            response = self.client.post(url, json={'scheduleAt': '2100-01-01T00:00:00Z'})
         self.assertEqual(response.status_code, 200)
         current = self._job_runtime.get_target(target.id, db_path=self.db_path)
         self.assertEqual(current.attempts, 2)

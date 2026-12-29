@@ -44,7 +44,7 @@ from myUtils import media_remote_storage
 from myUtils import media_pipeline
 from myUtils import profiles as profile_registry
 from myUtils import prepared_publishers
-from myUtils import token_state, token_maintenance
+from myUtils import auto_renewal, token_state, token_maintenance
 from myUtils import content_rules
 from myUtils import sociamonials_fallback
 from myUtils import sociamonials_reclaim
@@ -302,8 +302,9 @@ class WorkerConfig:
 
 
 class PublishWorker:
-    # Token refresh runs every N ticks (at 1s poll interval ≈ every 5 min by default)
+    # Upper bound even when a busy loop takes much longer than its poll interval.
     _MAINTENANCE_TICK_INTERVAL: int = 300
+    _RENEWAL_INTERVAL_SECONDS = 120
     # Sweep abandoned `running` targets roughly once a minute (see
     # jobs.requeue_stale_running). Cheap indexed SELECT when nothing is stale.
     _STALE_SWEEP_TICK_INTERVAL: int = 60
@@ -355,6 +356,7 @@ class PublishWorker:
         self._tasks: set[asyncio.Task] = set()
         self._prep_tasks: set[asyncio.Task] = set()
         self._maintenance_counter: int = 0
+        self._renewal_due = time.monotonic() + self._RENEWAL_INTERVAL_SECONDS
         self._stale_sweep_counter: int = 0
         self._prep_sweep_counter: int = 0
         self._maintenance_task: asyncio.Task | None = None
@@ -401,6 +403,7 @@ class PublishWorker:
         """
 
         disk_failures = 0
+        self._renewal_due = 0.0  # first heartbeat of a persistent worker, not one-shot drain
         while not self._stop.is_set():
             try:
                 await self._tick()
@@ -513,7 +516,8 @@ class PublishWorker:
 
     def _is_account_stale(self, account: profile_registry.Account) -> bool:
         """Return True if the account's token is missing or expires within 5 min."""
-        import sqlite3
+        if not getattr(account, 'enabled', True):
+            return False
         config = dict(account.config or {})
         platform = account.platform
 
@@ -555,6 +559,10 @@ class PublishWorker:
             # Includes periodic READ validation for non-expiring tokens and
             # data-access deadlines; it does not force a token exchange.
             return token_maintenance.meta_maintenance_due(config, margin_seconds=skew)
+        if not config.get('accessTokenExpiresAt'):
+            last = token_state.parse_time(config.get('lastAutoRefreshAt') or config.get('lastManualRefreshAt'))
+            if last and timedelta(0) <= token_state.utc_now() - last < timedelta(minutes=15):
+                return False
         if platform == 'threads' and not token_maintenance.threads_refresh_allowed(config):
             return False
 
@@ -575,7 +583,7 @@ class PublishWorker:
             # so genuinely non-refreshable tokens are left untouched.
             if platform in self._LONG_LIVED_TOKEN_PLATFORMS:
                 return True
-            return bool(str(config.get("refreshToken") or "").strip())
+            return bool(config.get('refreshToken') or config.get('refreshTokenEnv'))
         return expires_at <= (self._utc_now() + timedelta(seconds=skew))
 
     def _in_backoff(self, config: dict) -> bool:
@@ -607,96 +615,64 @@ class PublishWorker:
             parsed = parsed.astimezone(timezone.utc).replace(tzinfo=None)
         return parsed
 
-    def _refresh_account(self, account: profile_registry.Account) -> None:
-        """Refresh a stale account token using prepared_publishers helpers."""
-        import sqlite3
+    def _maintenance_due(self, account):
+        cfg = account.config or {}
+        if account.platform in {'twitter', 'youtube', 'tiktok'} and not (
+                cfg.get('refreshToken') or cfg.get('refreshTokenEnv')):
+            return False  # stale but not renewable
+        if self._is_account_stale(account):
+            return True
+        # A read does not exchange a Threads token or reset its minimum age.
+        return bool(account.platform == 'threads' and account.enabled and cfg.get('accessToken')
+                    and (cfg.get('threadUserId') or cfg.get('userId')) and not cfg.get('_needsReconnect')
+                    and profile_registry.effective_auth_type(cfg, account.auth_type, 'threads') == 'api'
+                    and not self._in_backoff(cfg) and token_maintenance.self_check_due(cfg))
+
+    def _renew_due(self, snapshot):
+        # Serialize web/worker renewal across processes. Reread after acquiring
+        # the lock, so a completed reconnect or disabled account wins the race.
+        with auto_renewal.account_flight(snapshot, self._db_path) as acquired:
+            if not acquired or self._stop.is_set():
+                return
+            account = profile_registry.get_account(snapshot.id, db_path=self._db_path)
+            if (account.platform != snapshot.platform or token_state.fingerprint(account) != token_state.fingerprint(snapshot)
+                    or not self._maintenance_due(account)):
+                return
+            self._refresh_account(account, scheduled=True)
+
+    def _refresh_account(self, account: profile_registry.Account, *, scheduled=False) -> None:
+        """Rotate credentials outside SQLite, then compare and merge the exact generation."""
         config = dict(account.config or {})
         platform = account.platform
-        now = datetime.now(tz=timezone.utc).replace(microsecond=0).isoformat(timespec="seconds")
-
+        rotation = {}
         try:
-            if platform == "tiktok":
-                refresh_token = str(config.get("refreshToken") or "").strip()
-                if not refresh_token:
+            if platform in {'tiktok', 'youtube', 'twitter'}:
+                if profile_registry.effective_auth_type(config, account.auth_type, platform) != 'api':
                     return
-                from myUtils import tiktok_auth
-                token_payload = tiktok_auth.refresh_access_token(refresh_token=refresh_token)
-                access_token = str(token_payload.get("access_token") or "")
-                user_info = tiktok_auth.fetch_user_info(access_token=access_token) if access_token else {}
-                # Apply via the same helper used in publish flow
-                new_config = prepared_publishers._apply_tiktok_token_payload(config, token_payload, user_info)
-                new_config.update({
-                    "openId": token_payload.get("open_id") or config.get("openId") or "",
-                    "scope": token_payload.get("scope") or config.get("scope") or "",
-                    "displayName": user_info.get("data", {}).get("user", {}).get("display_name") or config.get("displayName") or "",
-                    "avatarUrl": user_info.get("data", {}).get("user", {}).get("avatar_url") or config.get("avatarUrl") or "",
-                    "lastAutoRefreshAt": now,
-                })
-                config = new_config
-
-            elif platform == "youtube":
-                refreshed = prepared_publishers.refresh_youtube_access_token(config)
-                config.update({
-                    "accessToken": refreshed["access_token"],
-                    "accessTokenUpdatedAt": now,
-                    "lastAutoRefreshAt": now,
-                })
-                expires_in = refreshed.get("expires_in")
-                if expires_in:
-                    config["accessTokenExpiresAt"] = prepared_publishers._token_expiry_from_payload(
-                        {"expires_in": expires_in}, "expires_in"
-                    )
-
-            elif platform == "threads":
-                config.update(token_maintenance.maintain_threads(config, mode='auto'))
-
-            elif platform in {"facebook", "instagram"}:
-                config.update(token_maintenance.maintain_meta(
-                    config, platform, mode='auto', margin_seconds=self._LONG_LIVED_REFRESH_MARGIN_SECONDS))
-
-            elif platform == "twitter":
-                refresh_token = str(config.get("refreshToken") or "").strip()
-                if not refresh_token or profile_registry.effective_auth_type(
-                    config, account.auth_type, "twitter"
-                ) != "api":
-                    return
-
-                def _persist_twitter(updated_config: dict) -> None:
-                    token_state.require_saved(token_state.commit_success(
-                        account, token_state.credential_changes(account.config or {}, updated_config),
-                        db_path=self._db_path))
-
-                # Single-flight: the rotated refresh token is persisted inside
-                # the lock before another maintenance pass can read the old one.
-                updated, refreshed = prepared_publishers.refresh_twitter_token_single_flight(
-                    config,
-                    account_id=account.id,
-                    db_path=self._db_path,
-                    persist=_persist_twitter,
-                    extra_fields={"lastAutoRefreshAt": now},
-                    clear_markers=True,
-                )
-                if refreshed:
-                    _logger.info(
-                        f"worker self-maintenance: refreshed twitter account id={account.id}"
-                    )
-                return
-
+                patch = auto_renewal.maintain_short(platform, config, rotation)
+            elif platform == 'threads':
+                expiry = token_state.parse_time(config.get('accessTokenExpiresAt'))
+                read_only = scheduled and (not token_maintenance.threads_refresh_allowed(config) or
+                    bool(expiry and expiry > token_state.utc_now() + timedelta(seconds=self._LONG_LIVED_REFRESH_MARGIN_SECONDS)))
+                patch = token_maintenance.maintain_threads(config, mode='auto', read_only=read_only)
+            elif platform in {'facebook', 'instagram'}:
+                patch = token_maintenance.maintain_meta(config, platform, mode='auto',
+                    margin_seconds=self._LONG_LIVED_REFRESH_MARGIN_SECONDS)
             else:
-                return  # unknown platform
-
-            # Cross-process CAS: a reconnect (even with the same token) wins
-            # over stale maintenance; route and operator fields merge intact.
-            updated = token_state.commit_success(
-                account, token_state.credential_changes(account.config or {}, config), db_path=self._db_path)
+                return
+            updated = token_state.commit_validation(account,
+                token_state.credential_changes(config, {**config, **patch}), db_path=self._db_path)
             if updated is not None:
-                _logger.info(f"worker self-maintenance: validated {platform} account id={account.id}")
-
+                action = 'refreshed' if patch.get('lastAutoRefreshAt') else 'checked'
+                _logger.info(f'worker self-maintenance: {action} {platform} account id={account.id}')
         except Exception as exc:
+            if rotation:
+                self._handle_refresh_failure(account, config, exc, rotation=rotation)
+                return
             self._handle_refresh_failure(account, config, exc)
 
     def _handle_refresh_failure(
-        self, account: profile_registry.Account, config: dict, exc: Exception
+        self, account: profile_registry.Account, config: dict, exc: Exception, *, rotation=None
     ) -> None:
         """Only a structured terminal rejection requires reconnect.
 
@@ -708,9 +684,9 @@ class PublishWorker:
             updated = token_state.commit_failure(
                 account, exc, db_path=self._db_path,
                 self_check=account.platform in {'facebook', 'instagram'},
-                backoff_base=self._MAINTENANCE_BACKOFF_BASE_SECONDS,
+                backoff_base=120 if account.platform in {'twitter', 'youtube', 'tiktok'} else self._MAINTENANCE_BACKOFF_BASE_SECONDS,
                 backoff_cap=self._MAINTENANCE_BACKOFF_CAP_SECONDS,
-                alert_state=alert_state,
+                alert_state=alert_state, rotation=rotation,
             )
         except Exception as persist_exc:
             _logger.error(f"worker self-maintenance: could not persist failure for account id={account.id}: {token_state.safe_error(persist_exc)}")
@@ -770,7 +746,7 @@ class PublishWorker:
         stale = []
         for account in accounts:
             try:
-                if self._is_account_stale(account):
+                if self._maintenance_due(account):
                     stale.append(account)
             except Exception as exc:  # noqa: BLE001 — one bad config must not
                 # strand every other account's refresh. Log and skip it.
@@ -783,13 +759,19 @@ class PublishWorker:
             return
 
         _logger.info(f"worker self-maintenance: refreshing {len(stale)} stale accounts")
-        for account in stale:
+        # Bound provider concurrency, but don't let one slow account starve the rest.
+        async def renew(account):
+            if self._stop.is_set():
+                return
+            try:
+                await asyncio.to_thread(self._renew_due, account)
+            except Exception as exc:
+                _logger.warning(f'worker renewal skipped id={account.id}: {type(exc).__name__}')
+
+        for index in range(0, len(stale), 3):
             if self._stop.is_set():
                 break
-            # Run refresh synchronously in a thread pool so it doesn't block the async loop
-            import concurrent.futures
-            loop = asyncio.get_running_loop()
-            await loop.run_in_executor(None, self._refresh_account, account)
+            await asyncio.gather(*(renew(account) for account in stale[index:index + 3]))
 
     async def _tick(self) -> None:
         was_ready = self._dispatch_ready
@@ -825,15 +807,16 @@ class PublishWorker:
             if exc is not None:
                 _logger.error(f"campaign prep task crashed: {exc!r}")
 
-        # Self-maintenance: scan and refresh stale OAuth accounts on a slow cadence
-        # (~every _MAINTENANCE_TICK_INTERVAL ticks = 5 min at 1s poll interval).
         self._maintenance_counter += 1
-        if self._maintenance_counter >= self._MAINTENANCE_TICK_INTERVAL:
+        now = time.monotonic()
+        if (not self._stop.is_set() and (now >= self._renewal_due or
+                self._maintenance_counter >= self._MAINTENANCE_TICK_INTERVAL)
+                and (self._maintenance_task is None or self._maintenance_task.done())):
+            if self._maintenance_task and not self._maintenance_task.cancelled() and self._maintenance_task.exception():
+                _logger.warning('Previous maintenance cycle failed; retrying')
             self._maintenance_counter = 0
-            if not self._stop.is_set() and (
-                self._maintenance_task is None or self._maintenance_task.done()
-            ):
-                self._maintenance_task = asyncio.create_task(self._run_maintenance_tick())
+            self._renewal_due = now + self._RENEWAL_INTERVAL_SECONDS
+            self._maintenance_task = asyncio.create_task(self._run_maintenance_tick())
 
         # Recover targets a dead predecessor left stuck in `running`. Without
         # this, a Gunicorn/container restart mid-upload strands the row

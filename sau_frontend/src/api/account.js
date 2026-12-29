@@ -79,6 +79,10 @@ export const accountApi = {
   },
 
   // Check a single account's connection / cookie validity
+  verifyDestination(accountId) {
+    return http.post(`/api/accounts/${accountId}/check`, { destination: true }, { timeout: 120000, silentError: true })
+  },
+
   checkConnection(accountId) {
     return http.post(`/accounts/${accountId}/check-connection`)
   },

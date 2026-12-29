@@ -604,8 +604,12 @@ def refresh_twitter_token_single_flight(
     is invoked inside the lock; callers that need their own write semantics
     pass a callable.
     """
-    lock = twitter_refresh_lock(account_id)
-    with lock:
+    from contextlib import nullcontext
+    from myUtils.auto_renewal import grant_lock
+    flight = grant_lock(account_id, db_path) if account_id and db_path else nullcontext(True)
+    with twitter_refresh_lock(account_id), flight as acquired:
+        if not acquired:
+            raise PreparedPublishError('Another X renewal is in progress; retry shortly', retryable=True)
         latest = _read_account_config(account_id, db_path)
         merged = {**config, **latest} if latest is not None else dict(config)
         # A different credential generation won while this caller waited. Do
@@ -2430,7 +2434,14 @@ def publish_tiktok_sync(account, payload: dict, *, session=None) -> dict:
     if len(media["images"]) > 35:
         raise PreparedPublishError("TikTok photo posts support at most 35 images")
     http = _get_session(session)
-    access_token, updated_config = _ensure_tiktok_access_token(config, session=http)
+    if (getattr(account, 'id', None) and payload.get('_db_path') and _is_tiktok_access_token_stale(config)
+            and (config.get('refreshToken') or config.get('refreshTokenEnv'))):
+        # Rotate and commit before creator-info, upload or delivery polling can fail.
+        from myUtils.auto_renewal import renew_for_publish
+        config = renew_for_publish(account, payload['_db_path'], session=http)
+        access_token, updated_config = config['accessToken'], None
+    else:
+        access_token, updated_config = _ensure_tiktok_access_token(config, session=http)
     creator_info = {}
     if publish_mode == "direct":
         creator_info = query_tiktok_creator_info(config, access_token=access_token, session=http)
@@ -3204,7 +3215,8 @@ def refresh_twitter_access_token(config: dict[str, Any], *, session=None) -> dic
     }
 
 
-def refresh_youtube_access_token(config: dict[str, Any], *, session=None) -> dict:
+def refresh_youtube_access_token(config: dict[str, Any], *, session=None, on_grant=None) -> dict:
+    from myUtils import token_state
     channel_id = str(config.get("channelId") or "").strip()
     if not channel_id:
         raise PreparedPublishError("YouTube refresh requires channelId")
@@ -3224,25 +3236,21 @@ def refresh_youtube_access_token(config: dict[str, Any], *, session=None) -> dic
             "refresh_token": refresh_token,
             "grant_type": "refresh_token",
         },
-        timeout=120,
+        timeout=30,
     )
-    _raise_for_status(token_response)
-    token_payload = token_response.json()
+    token_payload = token_state.response_payload(token_response)
+    if on_grant:
+        on_grant(token_payload)
     access_token = str(token_payload.get("access_token") or "")
     if not access_token:
         raise PreparedPublishError("Google token response did not include access_token")
     channel_response = http.get(
         YOUTUBE_CHANNELS_URL,
         headers={"Authorization": f"Bearer {access_token}"},
-        params={"part": "id,snippet", "id": channel_id},
-        timeout=120,
+        params={'part': 'id,snippet', 'mine': 'true', 'maxResults': 50},
+        timeout=30,
     )
-    _raise_for_status(channel_response)
-    return {
-        "access_token": access_token,
-        "expires_in": token_payload.get("expires_in"),
-        "channel": _response_payload(channel_response),
-    }
+    return {**token_payload, 'channel': token_state.response_payload(channel_response)}
 
 
 def _google_access_token(config: dict[str, Any], *, session=None) -> str:

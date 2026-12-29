@@ -2090,7 +2090,7 @@ def repair_unstarted_pending_target(
 
 def reschedule_target(
     target_id: int, schedule_at: str, *, workspace_id: str | None = None,
-    db_path: Path | None = None,
+    db_path: Path | None = None, enforce_window: bool = False,
 ) -> Target:
     """Change a future slot, never recover or reset a publication intent.
 
@@ -2109,6 +2109,11 @@ def reschedule_target(
             raise ValueError("scheduleAt must be in the future")
         _check_resubmission(row, {TARGET_PENDING, TARGET_RETRYING, TARGET_FAILED,
                                   TARGET_CANCELLED, TARGET_BLOCKED})
+        if enforce_window:
+            from myUtils.submissions import validate_schedule_window
+            validate_schedule_window(candidate, now=now)
+        if row['lease_token'] is not None:
+            raise ValueError('Target is leased; reload before rescheduling')
         _validate_calendar_slot(conn, row, candidate, now)
         conn.execute("UPDATE publish_job_targets SET schedule_at=? WHERE id=? AND status=?",
                      (candidate.isoformat(), target_id, row["status"]))

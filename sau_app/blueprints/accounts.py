@@ -21,6 +21,7 @@ from pathlib import Path
 from flask import Blueprint, jsonify, request
 
 from myUtils import account_events, prepared_publishers, secret_redaction, token_state
+from myUtils import account_connection
 from myUtils import profiles as profile_registry
 from utils.conf_defaults import BASE_DIR
 
@@ -603,11 +604,11 @@ def api_accounts():
                             expires_human = f"in {d} days"
             except Exception:
                 pass
-        native = token_state.native_state(a) if platform in {'facebook', 'instagram', 'threads'} else None
-        route = token_state.publishing_route(a, native) if native is not None else None
+        facts = account_connection.projection(a, db_path)
+        native = facts['nativeCredentials']
         if native is not None:
             cookie_status = {'reconnect_required': 'invalid', 'expired': 'expired', 'missing': 'missing',
-                             'unknown': 'unknown', 'warning': 'unknown', 'expiring': 'soon', 'valid': 'valid'}[native['state']]
+                             'unknown': 'unknown', 'warning': 'unknown', 'expiring': 'soon', 'valid': 'valid'}.get(native['state'], 'unknown')
             # Keep legacy fields, without a fake ten-year or expired label for
             # unknown/revoked credentials. Separate page/user facts are below.
             if native['token']['mode'] == 'never':
@@ -640,8 +641,7 @@ def api_accounts():
             "cookieStatus": cookie_status,
             "expiresAt": expires_human,
             'enabled': bool(a.enabled),
-            'nativeCredentials': native,
-            'publishingRoute': route,
+            **facts,
         })
     return jsonify({"code": 200, "data": out, "msg": "ok"})
 
@@ -675,12 +675,13 @@ def api_account_groups():
 def api_accounts_health():
     """Per-platform readiness summary."""
     db_path = _current_db_path()
-    rows = profile_registry.list_accounts(db_path=db_path)
+    rows = profile_registry.list_accounts(workspace_id=_workspace_scope(), db_path=db_path)
     agg = {}
     for a in rows:
         h = agg.setdefault(a.platform, {"id": a.platform, "ready": 0, "total": 0})
         h["total"] += 1
-        if a.enabled and a.status in (0, 1):
+        proof = account_connection.projection(a, db_path)['publishReadiness']
+        if a.enabled and proof['ready'] and proof['evidenceFresh']:
             h["ready"] += 1
     for h in agg.values():
         h["pct"] = round(100 * h["ready"] / h["total"]) if h["total"] else 0
@@ -691,11 +692,18 @@ def api_accounts_health():
 def api_account_check(account_id):
     """Check an account's connection / cookie validity."""
     try:
-        profile_registry.get_account(
+        account = profile_registry.get_account(
             account_id, workspace_id=_workspace_scope(), db_path=_current_db_path()
         )
     except LookupError:
         return jsonify({"code": 404, "msg": "Account not found", "data": None}), 404
+    body = request.get_json(silent=True) or {}
+    if isinstance(body, dict) and body.get('destination') is True:
+        try:
+            proof = account_connection.verify(account, _current_db_path())
+        except Exception:
+            return jsonify({'code': 422, 'msg': 'Publishing access could not be verified. Check the destination, permissions or retry later.', 'data': None}), 422
+        return jsonify({'code': 200, 'msg': 'ok', 'data': {'accountId': account.id, 'publishReadiness': proof}}), 200
     try:
         result = _run_account_connection_check(account_id=account_id, db_path=_current_db_path())
         return jsonify({"code": 200, "data": {"ok": True, "message": "Connection valid"}, "msg": "ok"})

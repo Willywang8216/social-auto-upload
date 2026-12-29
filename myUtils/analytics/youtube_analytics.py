@@ -19,60 +19,6 @@ logger = logging.getLogger(__name__)
 
 YOUTUBE_SEARCH_URL = "https://www.googleapis.com/youtube/v3/search"
 YOUTUBE_VIDEOS_URL = "https://www.googleapis.com/youtube/v3/videos"
-GOOGLE_TOKEN_URL = "https://oauth2.googleapis.com/token"
-
-
-def _refresh_token(config: dict[str, Any], session: requests.Session) -> str:
-    """Refresh YouTube access token and return the new access_token.
-
-    Client credentials are stored as environment variable names in the
-    account config (``clientIdEnv`` / ``clientSecretEnv``) and resolved
-    at runtime — matching the pattern used by ``youtube_auth.py``.
-    """
-    import os
-
-    client_id_env = config.get("clientIdEnv") or "YT_CLIENT_ID"
-    client_secret_env = config.get("clientSecretEnv") or "YT_CLIENT_SECRET"
-    client_id = str(os.environ.get(client_id_env, "") or "").strip()
-    client_secret = str(os.environ.get(client_secret_env, "") or "").strip()
-    refresh_token = str(config.get("refreshToken") or "").strip()
-    if not client_id or not client_secret or not refresh_token:
-        raise ValueError(
-            "YouTube analytics requires env vars "
-            f"{client_id_env}/{client_secret_env} and refreshToken in account config"
-        )
-
-    resp = session.post(
-        GOOGLE_TOKEN_URL,
-        data={
-            "client_id": client_id,
-            "client_secret": client_secret,
-            "refresh_token": refresh_token,
-            "grant_type": "refresh_token",
-        },
-        timeout=30,
-    )
-    if not resp.ok:
-        err_desc = ""
-        try:
-            err_body = resp.json()
-            err_desc = err_body.get("error_description") or err_body.get("error") or ""
-        except Exception:
-            pass
-        logger.error(
-            "YouTube token refresh failed for %s: %s — %s",
-            config.get("channelId", "?"),
-            resp.status_code,
-            err_desc,
-        )
-        raise ValueError(
-            f"YouTube token refresh failed ({resp.status_code}): {err_desc or 'refresh token may be revoked — re-authorize the account'}"
-        )
-    token_data = resp.json()
-    access_token = token_data.get("access_token")
-    if not access_token:
-        raise ValueError("Google token response did not include access_token")
-    return access_token
 
 
 def list_channel_videos(
@@ -206,11 +152,9 @@ def sync_youtube_account(
     if not channel_id:
         raise ValueError("YouTube account config missing channelId")
 
-    try:
-        access_token = _refresh_token(config, session)
-    except ValueError as exc:
-        logger.warning("YouTube channel %s: token refresh failed (%s). Re-authorize the account.", channel_id, exc)
-        raise  # surface auth failure so sync logs it as an error
+    access_token = str(config.get('accessToken') or '').strip()
+    if not access_token:
+        raise ValueError('YouTube access token unavailable; wait for renewal or reconnect in Accounts')
     video_ids = list_channel_videos(channel_id, access_token, session, max_results=max_videos)
 
     if not video_ids:
