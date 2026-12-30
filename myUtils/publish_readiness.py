@@ -306,22 +306,51 @@ def _project(account, context, native, row, dependency=None):
 
 def destination_readiness(account, settings=None, *, db_path):
     """Truthful read-only projection; absent database/table is never created."""
+    return destination_batch([account], db_path=db_path, settings=settings)[0]
+
+
+def destination_batch(accounts, *, db_path, settings=None):
+    """Share one read-only connection per request, never a cross-request cache.
+
+    Bound each read transaction so a large list doesn't hold up SQLite writers.
+    Only return fully materialized results, never an iterator holding the lock.
+    """
+    accounts = list(accounts)
+    if not accounts:
+        return []
+    try:
+        conn = _read_connection(db_path)
+    except (OSError, sqlite3.Error):
+        return [_stored_destination(account, settings, None) for account in accounts]
+    try:
+        results = []
+        for index in range(0, len(accounts), 32):
+            conn.execute('BEGIN')
+            results.extend(_stored_destination(account, settings, conn) for account in accounts[index:index + 32])
+            conn.rollback()
+        return results
+    finally:
+        conn.close()
+
+
+def _stored_destination(account, settings, conn):
     context = {"provider": "direct", "fingerprint": None}
     native = None
-    conn = None
     try:
         config = _config(account)
         context["provider"] = str(config.get("publishingProvider") or "direct").lower()
         native = _native_health(account, config)
-        conn = _read_connection(db_path)
-        conn.execute('BEGIN')
+        if conn is None:
+            return _result(context, native, 'readiness_unavailable')
         current_account = conn.execute('SELECT * FROM accounts WHERE id = ? AND workspace_id IS ?',
                                        (_value(account, 'id'), _value(account, 'workspace_id'))).fetchone()
         if not current_account:
             return _result(context, native, 'configuration_changed')
-        settings = _settings(conn, account, settings)
+        current_settings = _settings(conn, current_account, None)
+        if settings is None:
+            settings = current_settings
         context = _context(account, settings)
-        current = _context(current_account, _settings(conn, current_account, None))
+        current = _context(current_account, current_settings)
         if current['fingerprint'] != context['fingerprint']:
             return _result(current, _native_health(current_account, current['config']), 'configuration_changed')
         account, context = current_account, current
@@ -338,9 +367,25 @@ def destination_readiness(account, settings=None, *, db_path):
         return _result(context, native, "readiness_unavailable")
     except (ValueError, TypeError, KeyError):
         return _result(context, native, "configuration_required")
+
+
+def begin_destination_recheck(account, settings, *, db_path):
+    """Retire only the selected proof, before provider I/O, not on a late failure.
+
+    An interrupted check must not re-enable the old grant. A successful check
+    finishing in parallel may replace it. Never touch delivery receipts here.
+    """
+    context = _context(account, settings)
+    conn = _read_connection(db_path, writable=True)
+    try:
+        with conn:
+            conn.execute("""UPDATE publish_destination_readiness
+                SET status='unverified', reason='recheck_requested'
+                WHERE account_id=? AND workspace_id IS ? AND provider=?
+                  AND config_fingerprint=? AND status='ready'""",
+                (_value(account, 'id'), _value(account, 'workspace_id'), context['provider'], context['fingerprint']))
     finally:
-        if conn:
-            conn.close()
+        conn.close()
 
 
 def record_destination_readiness(account, settings=None, *, proof, provider, db_path,

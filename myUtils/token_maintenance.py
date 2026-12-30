@@ -170,7 +170,10 @@ def maintain_meta(config, platform, *, mode='auto', margin_seconds=7 * 86400, re
     pages = meta_auth.fetch_managed_pages(access_token=user_token, session=session).get('data')
     page = meta_candidates(pages, platform, config, require_identity=True)[0]
     patch = meta_credential_patch(config, platform, page=page, user_token=user_token, user_expiry=resolved, session=session)
-    if read_only:
+    page_changed = patch['accessToken'] != config.get('accessToken')
+    if not page_changed:
+        patch.pop('accessTokenUpdatedAt', None)
+    if read_only or not (needs_rotate or page_changed):
         patch['lastConnectionCheckAt'] = token_state.iso_now()
     else:
         patch['lastAutoRefreshAt' if mode == 'auto' else 'lastManualRefreshAt'] = token_state.iso_now()

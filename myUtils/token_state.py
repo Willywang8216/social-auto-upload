@@ -76,6 +76,13 @@ def parse_time(value) -> datetime | None:
         return None
 
 
+def latest_refresh(config) -> datetime | None:
+    """A connection check, OAuth login or future clock skew isn't a refresh."""
+    now = utc_now()
+    times = (parse_time(config.get(key)) for key in ('lastAutoRefreshAt', 'lastManualRefreshAt'))
+    return max((stamp for stamp in times if stamp and stamp <= now), default=None)
+
+
 def _count(value) -> int:
     try:
         return max(0, int(value or 0))
@@ -407,7 +414,7 @@ def native_state(account) -> dict:
     error = cfg.get("_nativeCredentialError")
     error = error if isinstance(error, dict) else {}
     last_checked = cfg.get("_nativeCredentialCheckedAt") or cfg.get("_lastTokenSelfCheckAt") or ""
-    if cfg.get("_needsReconnect"):
+    if cfg.get('_needsReconnect') or cfg.get('_nativeCredentialState') == 'reconnect_required':
         state, reason = "reconnect_required", error.get("reason") or "Native credentials require reconnect"
     elif error.get("kind") == "configuration" or cfg.get("_nativeCredentialState") == "configuration_required":
         state, reason = "configuration_required", error.get("reason") or "Native OAuth configuration requires operator action"

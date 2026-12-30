@@ -544,7 +544,7 @@ def api_accounts():
         db_path=db_path,
     )
     out = []
-    for a in rows:
+    for a, facts in account_connection.projections(rows, db_path):
         config = a.config or {}
         platform = a.platform or ""
         account_name = a.account_name or ""
@@ -604,7 +604,6 @@ def api_accounts():
                             expires_human = f"in {d} days"
             except Exception:
                 pass
-        facts = account_connection.projection(a, db_path)
         native = facts['nativeCredentials']
         if native is not None:
             cookie_status = {'reconnect_required': 'invalid', 'expired': 'expired', 'missing': 'missing',
@@ -677,10 +676,10 @@ def api_accounts_health():
     db_path = _current_db_path()
     rows = profile_registry.list_accounts(workspace_id=_workspace_scope(), db_path=db_path)
     agg = {}
-    for a in rows:
+    for a, facts in account_connection.projections(rows, db_path):
         h = agg.setdefault(a.platform, {"id": a.platform, "ready": 0, "total": 0})
         h["total"] += 1
-        proof = account_connection.projection(a, db_path)['publishReadiness']
+        proof = facts['publishReadiness']
         if a.enabled and proof['ready'] and proof['evidenceFresh']:
             h["ready"] += 1
     for h in agg.values():

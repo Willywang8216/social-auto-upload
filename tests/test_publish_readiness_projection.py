@@ -93,6 +93,35 @@ def record(db, account, **kwargs):
                                                  provider=provider, db_path=db, **kwargs)
 
 
+def test_batch_reuses_one_read_only_connection_without_crossing_workspaces(db, account, monkeypatch):
+    record(db, account)
+    foreign = dict(account, workspace_id='tenant-b')
+    rotated = dict(account, config={**account['config'], 'accessToken': 'new'})
+    malformed = dict(account, config={**account['config'], 'requiredCapabilities': 7})
+    rows = [account, foreign, rotated, malformed] * 9
+    expected = [readiness.destination_readiness(item, db_path=db) for item in rows]
+    opened = Mock(wraps=readiness._read_connection)
+    monkeypatch.setattr(readiness, '_read_connection', opened)
+    assert readiness.destination_batch([], db_path=db) == []
+    actual = readiness.destination_batch(rows, db_path=db)
+    opened.assert_called_once_with(db)
+    assert actual == expected
+    assert [item['ready'] for item in actual] == [True, False, False, False] * 9
+    for stale in (foreign, rotated):
+        readiness.begin_destination_recheck(stale, {}, db_path=db)
+        assert readiness.destination_readiness(account, db_path=db)['ready']
+    readiness.begin_destination_recheck(account, {}, db_path=db)
+    assert not readiness.destination_batch([account], db_path=db)[0]['ready']
+    with closing(sqlite3.connect(db)) as conn:
+        assert conn.execute('SELECT evidence_json FROM publish_destination_readiness').fetchone()[0]
+
+
+def test_missing_batch_database_never_creates_or_authorizes(tmp_path, account):
+    absent = tmp_path / 'absent.db'
+    result = readiness.destination_batch([account], db_path=absent)[0]
+    assert result['reasonCode'] == 'readiness_unavailable' and not result['ready'] and not absent.exists()
+
+
 def test_name_timestamp_and_future_token_are_not_authorization(db, account):
     body = readiness.destination_readiness(account, db_path=db)
     assert body['phase'] == body['reasonCode'] == 'configured_unverified'

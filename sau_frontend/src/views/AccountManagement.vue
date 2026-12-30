@@ -282,15 +282,17 @@
           <div>Native: {{ nativeStateLabel(acct.nativeCredentials.state) }} · {{ acct.nativeCredentials.reason }}</div>
           <div>{{ nativeExpiryDetails(acct) }}</div>
           <div>Last checked: {{ acct.nativeCredentials.lastCheckedAt || 'not checked' }}</div>
-          <div v-if="acct.connection?.lastRefreshAt">Token updated: {{ acct.connection.lastRefreshAt }}</div>
-          <div v-if="acct.connection?.nextRetryAt">Next renewal retry: {{ acct.connection.nextRetryAt }}</div>
+          <div v-if="acct.connection?.lastRefreshAt">Last renewal: {{ acct.connection.lastRefreshAt }}</div>
+          <div v-if="acct.connection?.refreshExpiresAt">Renewal credential expires: {{ acct.connection.refreshExpiresAt }}</div>
+          <div v-if="Date.parse(acct.connection?.nextRetryAt) > clock">Retry no earlier than: {{ acct.connection.nextRetryAt }}</div>
           <div v-if="acct.publishingRoute?.provider === 'sociamonials'">Managed primary and native OAuth are verified separately.</div>
         </div>
         <div class="acct-handle" style="padding:0 14px 10px">
-          <div v-if="acct.readiness?.reasonCode === 'evidence_expired'">Publishing check expired. This does not disconnect the account.</div>
+          <div v-if="checking.has(acct.id)">Checking the selected destination…</div>
+          <div v-else-if="acct.readiness?.reasonCode === 'evidence_expired' || (acct.readiness?.ready && !publishingReady(acct))">Publishing check expired. This does not disconnect the account.</div>
           <div v-else>{{ acct.readiness?.reason || 'Fresh exact destination authorization has not been verified.' }}</div>
           <div v-if="acct.readiness?.checkedAt">Publishing check: {{ acct.readiness.checkedAt }} · valid until {{ acct.readiness.expiresAt || 'unknown' }}</div>
-          <div v-if="checkMessages[acct.id]" role="status">{{ checkMessages[acct.id] }}</div>
+          <div v-if="checkMessages[acct.id] && !publishingReady(acct)" role="status">{{ checkMessages[acct.id] }}</div>
           <div v-if="acct.readiness?.nextAttemptAt">Next retry / reset: {{ acct.readiness.nextAttemptAt }}</div>
         </div>
         <div class="acct-actions" @click.stop>
@@ -793,7 +795,7 @@ const filteredAccounts = computed(() => {
   let list = accounts.value
   if (filter.value === 'connected') list = list.filter(a => a.connection?.status === 'connected')
   else if (filter.value === 'ready') list = list.filter(a => publishingReady(a))
-  else if (filter.value === 'attn') list = list.filter(a => a.enabled && (a.reconnectRequired || ['configured', 'missing'].includes(a.connection?.status) || ['warning','configuration_required'].includes(a.nativeCredentials?.state)))
+  else if (filter.value === 'attn') list = list.filter(a => a.enabled && (a.reconnectRequired || ['configured', 'missing', 'renewal_pending'].includes(a.connection?.status) || ['warning','configuration_required'].includes(a.nativeCredentials?.state)))
   if (platformFilter.value) list = list.filter(a => a.platformSlug === platformFilter.value)
   if (groupFilter.value) {
     if (groupFilter.value === '__none__') {
@@ -914,9 +916,10 @@ const defaultAvatar = (name) => `https://ui-avatars.com/api/?name=${encodeURICom
 
 const clock = ref(Date.now())
 const publishingReady = a => a.enabled !== false && a.readiness?.ready === true && a.readiness?.evidenceFresh === true
-  && Date.parse(a.readiness.expiresAt) > clock.value
+  && Date.parse(a.readiness.expiresAt) > Math.max(clock.value, Date.now())
 const cookieStatusClass = (acct) => {
   if (acct.connection?.status === 'disabled') return 'ck-soon'
+  if (acct.connection?.status === 'renewal_pending') return 'ck-soon'
   if (acct.connection?.status === 'connected' && !['expiring', 'warning', 'configuration_required'].includes(acct.nativeCredentials?.state)) return 'ck-valid'
   if (acct.nativeCredentials) {
     if (['reconnect_required', 'expired', 'missing'].includes(acct.nativeCredentials.state)) return 'ck-exp'
@@ -929,6 +932,7 @@ const cookieStatusClass = (acct) => {
 const cookieStatusLabel = (acct) => {
   if (acct.connection?.status === 'disabled') return 'Disabled'
   if (acct.reconnectRequired) return 'Reconnect required'
+  if (acct.connection?.status === 'renewal_pending') return 'Renewal pending'
   if (acct.connection?.status === 'connected') return 'Connected'
   if (acct.connection?.status === 'missing') return 'Not connected'
   if (acct.connection?.status === 'configured') return 'Configured'
@@ -950,14 +954,14 @@ const nativeStateLabel = (state) => ({
   unknown: 'Check pending', configuration_required: 'Configuration required', expiring: 'Native expiry approaching', valid: 'Validated at last check',
 }[state] || 'Check pending')
 const tokenExpiryLabel = (token) => token?.mode === 'never' ? 'No scheduled expiry'
-  : token?.mode === 'unknown' || !token?.expiresAt ? 'Unknown' : token.expiresAt.slice(0, 10)
+  : token?.mode === 'unknown' || typeof token?.expiresAt !== 'string' || !token.expiresAt ? 'Unknown' : token.expiresAt.slice(0, 10)
 const nativeExpiryDetails = (acct) => {
   const native = acct.nativeCredentials
   const parts = [`${native.userToken ? 'Page' : 'Token'} expiry: ${tokenExpiryLabel(native.token)}`]
   if (native.userToken) parts.push(`User expiry: ${tokenExpiryLabel(native.userToken)}`)
   for (const [label, token] of [['Page/token', native.token], ['User', native.userToken]]) {
     if (!token) continue
-    const deadline = token.dataAccessExpiresAt?.slice(0, 10)
+    const deadline = (typeof token.dataAccessExpiresAt === 'string' && token.dataAccessExpiresAt.slice(0, 10))
       || (token.dataAccessExpiresAtEpoch === 0 ? 'No scheduled deadline' : 'Unknown')
     parts.push(`${label} data access: ${deadline}`)
   }
@@ -987,11 +991,14 @@ const canVerify = a => a.enabled && (a.publishingRoute?.provider === 'sociamonia
 const verifyDestination = async acct => {
   if (!canVerify(acct) || checking.value.has(acct.id)) return
   checking.value.add(acct.id)
+  // Drop cached approval immediately, even when both check and list requests fail.
+  acct.readiness = null
   delete checkMessages.value[acct.id]
   try {
     const { data } = await accountApi.verifyDestination(acct.id)
     if (data?.accountId !== acct.id || !publishingReady({ ...acct, readiness: data.publishReadiness })) throw new Error()
-    checkMessages.value[acct.id] = 'Publishing access verified. No post was sent.'
+    acct.readiness = data.publishReadiness
+    flash('Publishing access verified. No post was sent.')
   } catch {
     checkMessages.value[acct.id] = 'Publishing access not confirmed. Check permissions or retry later. Connection unchanged.'
   } finally {
@@ -1016,7 +1023,7 @@ const onReauth = (acct) => {
 const onRefreshToken = async (acct) => {
   try {
     await profilesApi.refreshAccountToken(acct.id)
-    flash(`Token refreshed for ${acct.accountName}`)
+    flash(`Credential check completed for ${acct.accountName}`)
     await loadAccounts()
   } catch (e) { flash('Refresh failed: ' + e.message) }
 }

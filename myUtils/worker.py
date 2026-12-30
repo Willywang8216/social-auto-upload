@@ -545,7 +545,7 @@ class PublishWorker:
         # auto-refresh them. This is what stops a dead credential from being
         # hammered hundreds of times a day. The flag is cleared automatically
         # on the next successful refresh (or when the operator reconnects).
-        if config.get("_needsReconnect"):
+        if config.get('_needsReconnect') or config.get('_nativeCredentialState') == 'reconnect_required':
             return False
         # Respect exponential back-off after consecutive refresh failures.
         if self._in_backoff(config):
@@ -560,7 +560,7 @@ class PublishWorker:
             # data-access deadlines; it does not force a token exchange.
             return token_maintenance.meta_maintenance_due(config, margin_seconds=skew)
         if not config.get('accessTokenExpiresAt'):
-            last = token_state.parse_time(config.get('lastAutoRefreshAt') or config.get('lastManualRefreshAt'))
+            last = token_state.latest_refresh(config)
             if last and timedelta(0) <= token_state.utc_now() - last < timedelta(minutes=15):
                 return False
         if platform == 'threads' and not token_maintenance.threads_refresh_allowed(config):
@@ -625,14 +625,20 @@ class PublishWorker:
         # A read does not exchange a Threads token or reset its minimum age.
         return bool(account.platform == 'threads' and account.enabled and cfg.get('accessToken')
                     and (cfg.get('threadUserId') or cfg.get('userId')) and not cfg.get('_needsReconnect')
+                    and cfg.get('_nativeCredentialState') != 'reconnect_required'
                     and profile_registry.effective_auth_type(cfg, account.auth_type, 'threads') == 'api'
                     and not self._in_backoff(cfg) and token_maintenance.self_check_due(cfg))
+
+    def _maintenance_paused(self):
+        return self._stop.is_set() or runtime.claims_paused(self._db_path)
 
     def _renew_due(self, snapshot):
         # Serialize web/worker renewal across processes. Reread after acquiring
         # the lock, so a completed reconnect or disabled account wins the race.
+        if self._maintenance_paused():
+            return
         with auto_renewal.account_flight(snapshot, self._db_path) as acquired:
-            if not acquired or self._stop.is_set():
+            if not acquired or self._maintenance_paused():
                 return
             account = profile_registry.get_account(snapshot.id, db_path=self._db_path)
             if (account.platform != snapshot.platform or token_state.fingerprint(account) != token_state.fingerprint(snapshot)
@@ -718,10 +724,12 @@ class PublishWorker:
                 ),
             )
         except Exception as alert_exc:  # noqa: BLE001 — alerting must never break maintenance
-            _logger.warning(f"worker self-maintenance: ops alert failed: {alert_exc!r}")
+            _logger.warning('worker self-maintenance: ops alert failed: %s', type(alert_exc).__name__)
 
     async def _run_maintenance_tick(self) -> None:
-        """Background scan-and-refresh for stale OAuth accounts."""
+        """Do not start provider work or send notifications during a release hold."""
+        if self._maintenance_paused():
+            return
         try:
             from myUtils import credential_health
             await asyncio.to_thread(credential_health.run_sweep, self._db_path)
@@ -729,15 +737,21 @@ class PublishWorker:
             _logger.warning(f"credential canary failed: {_scrub_secrets(str(exc))}")
         try:
             from myUtils import publish_slo
+            if self._maintenance_paused():
+                return
             await asyncio.to_thread(publish_slo.check, self._db_path)
         except Exception as exc:  # noqa: BLE001
             _logger.warning(f"publish SLO check failed: {_scrub_secrets(str(exc))}")
         try:
             from myUtils import publish_alert_outbox
+            if self._maintenance_paused():
+                return
             await asyncio.to_thread(publish_alert_outbox.flush_due, db_path=self._db_path)
         except Exception as exc:
             _logger.warning(f"worker notification retry failed: {_scrub_secrets(str(exc))}")
         try:
+            if self._maintenance_paused():
+                return
             accounts = await asyncio.to_thread(profile_registry.list_accounts, enabled=True, db_path=self._db_path)
         except Exception as exc:
             _logger.warning(f"worker self-maintenance: could not list accounts: {_scrub_secrets(str(exc))}")
@@ -753,7 +767,7 @@ class PublishWorker:
                 _logger.warning(
                     f"worker self-maintenance: staleness check failed for "
                     f"account {getattr(account, 'id', '?')} "
-                    f"({getattr(account, 'platform', '?')}): {exc}"
+                    f"({getattr(account, 'platform', '?')}): {type(exc).__name__}"
                 )
         if not stale:
             return
@@ -769,7 +783,7 @@ class PublishWorker:
                 _logger.warning(f'worker renewal skipped id={account.id}: {type(exc).__name__}')
 
         for index in range(0, len(stale), 3):
-            if self._stop.is_set():
+            if self._maintenance_paused():
                 break
             await asyncio.gather(*(renew(account) for account in stale[index:index + 3]))
 
@@ -806,6 +820,11 @@ class PublishWorker:
             exc = None if task.cancelled() else task.exception()
             if exc is not None:
                 _logger.error(f"campaign prep task crashed: {exc!r}")
+
+        # Still emit the draining heartbeat in _tick; don't consume the
+        # startup deadline or sweep queue leases during paused verification.
+        if self._maintenance_paused():
+            return
 
         self._maintenance_counter += 1
         now = time.monotonic()

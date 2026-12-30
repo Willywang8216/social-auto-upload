@@ -8,21 +8,50 @@ _PUBLIC = ('provider', 'phase', 'ready', 'evidenceFresh', 'reasonCode', 'reason'
            'expiresAt', 'nextAttemptAt')
 
 
+def display_native(account):
+    """Operator advice only. The admission path still blocks expired credentials."""
+    native = token_state.native_state(account)
+    cfg = account.config or {}
+    if account.platform not in ('twitter', 'youtube', 'tiktok'):
+        return native
+    now = token_state.utc_now()
+    access = token_state.parse_time(native['token']['expiresAt'])
+    data = token_state.parse_time(native['token']['dataAccessExpiresAt'])
+    refresh = token_state.parse_time(cfg.get('refreshTokenExpiresAt'))
+    if (not account.enabled or not (cfg.get('refreshToken') or cfg.get('refreshTokenEnv'))
+            or (refresh and refresh <= now) or (data and data <= now)
+            or native['state'] in ('reconnect_required', 'configuration_required')
+            or (account.platform == 'tiktok' and str(cfg.get('publishingProvider')).lower() == 'sociamonials')):
+        return native
+    if native['state'] == 'expired' and access and access <= now:
+        native.update(reconnectRequired=False,
+                      reason='Access token expired. Waiting for renewal; publishing is not confirmed.')
+    elif (native['state'] == 'expiring' and access and (access - now).total_seconds() > 300
+          and all(not deadline or (deadline - now).total_seconds() > 172800 for deadline in (refresh, data))):
+        checked = token_state.parse_time(native['lastCheckedAt'])
+        if cfg.get('_nativeCredentialState') == 'verified' and checked and checked <= now:
+            native.update(state='valid', reason='Native credentials validated at the last check')
+        else:
+            native.update(state='unknown', reason='Credentials saved; no recent identity check')
+    return native
+
+
+def projections(accounts, db_path):
+    accounts = list(accounts)
+    proofs = publish_readiness.destination_batch(accounts, db_path=db_path)
+    return [(account, _facts(account, proof)) for account, proof in zip(accounts, proofs, strict=True)]
+
+
 def projection(account, db_path):
-    proof = publish_readiness.destination_readiness(account, db_path=db_path)
+    return _facts(account, publish_readiness.destination_readiness(account, db_path=db_path))
+
+
+def _facts(account, proof):
     public = {key: proof.get(key) for key in _PUBLIC}
     cfg = account.config or {}
-    native = token_state.native_state(account) if account.auth_type == 'oauth' or account.platform in {
+    native = display_native(account) if account.auth_type == 'oauth' or account.platform in {
         'facebook', 'instagram', 'threads'} else None
     if native:
-        # Do not mark a normal one-hour renewable grant as a seven-day warning.
-        if account.platform in {'twitter', 'youtube', 'tiktok'} and native['state'] == 'expiring':
-            expiry = token_state.parse_time(native['token']['expiresAt'])
-            if expiry and (expiry - token_state.utc_now()).total_seconds() > 300:
-                native['state'] = 'valid' if (cfg.get('_nativeCredentialState') == 'verified'
-                                               and native['lastCheckedAt']) else 'unknown'
-                native['reason'] = ('Native credentials validated at the last check' if native['state'] == 'valid'
-                                    else 'Credentials saved; no recent identity check')
         route = token_state.publishing_route(account, native)
     else:
         route = {'provider': proof.get('provider'), 'enabled': bool(account.enabled),
@@ -38,6 +67,8 @@ def projection(account, db_path):
         status = 'disabled'
     elif reconnect:
         status = 'reconnect_required'
+    elif native and native['state'] == 'expired':
+        status = 'renewal_pending'
     elif linked:
         status = 'connected'
     elif (native or route).get('configured') or account.cookie_path:
@@ -47,9 +78,15 @@ def projection(account, db_path):
     def stamp(key):
         value = token_state.parse_time(cfg.get(key))
         return value.isoformat() if value else None
+    last = token_state.latest_refresh(cfg)
+    retry = token_state.parse_time(cfg.get('_nextMaintenanceAttemptAt'))
+    retryable = (account.enabled and native and not reconnect and retry and retry > token_state.utc_now()
+                 and not (account.platform == 'tiktok' and route.get('provider') == 'sociamonials'))
     return {'connection': {'status': status, 'connectedAt': stamp('connectedAt'),
-                           'lastRefreshAt': stamp('lastAutoRefreshAt') or stamp('accessTokenUpdatedAt'),
-                           'nextRetryAt': stamp('_nextMaintenanceAttemptAt')},
+                           'lastRefreshAt': last.isoformat() if last else None,
+                           'tokenUpdatedAt': stamp('accessTokenUpdatedAt'),
+                           'refreshExpiresAt': stamp('refreshTokenExpiresAt'),
+                           'nextRetryAt': retry.isoformat() if retryable else None},
             'nativeCredentials': native, 'publishingRoute': route, 'publishReadiness': public}
 
 
@@ -59,7 +96,8 @@ def verify(account, db_path):
     if not account.enabled:
         raise ValueError('Account is disabled')
     settings = profiles.get_profile(account.profile_id, db_path=db_path).settings
-    provider = str((account.config or {}).get('publishingProvider') or 'direct').lower()
+    provider = str((account.config or {}).get('publishingProvider') or 'direct').strip().lower()
+    publish_readiness.begin_destination_recheck(account, settings, db_path=db_path)
     if provider == 'sociamonials':
         backup_preparation.resolve_constraints(platform=account.platform, account=account,
                                                settings=settings, db_path=db_path)

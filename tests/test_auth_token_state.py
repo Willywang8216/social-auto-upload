@@ -809,7 +809,7 @@ def test_accounts_check_requires_current_grant_and_exact_channel(auth_db, monkey
         r = Mock(status_code=200)
         r.json.return_value = data
         return r
-    valid = reply({'scope': 'https://www.googleapis.com/auth/youtube.upload', 'expires_in': 3600})
+    valid = reply({'scope': 'https://www.googleapis.com/auth/youtube.upload', 'expires_in': '90'})
     http.get.side_effect = [reply({'scope': 'readonly', 'expires_in': 3600}), valid,
         reply({'items': [{'id': 'wrong'}]}), valid, reply({'items': [{'id': 'mine'}]})]
     endpoint = f'/api/accounts/{account.id}/check'
@@ -818,9 +818,19 @@ def test_accounts_check_requires_current_grant_and_exact_channel(auth_db, monkey
         assert res.status_code == status, res.get_json()
     proof = res.get_json()['data']['publishReadiness']
     assert proof['ready'] and proof['evidenceFresh'] and proof['expiresAt']
+    assert 0 < (token_state.parse_time(proof['expiresAt']) - token_state.utc_now()).total_seconds() <= 90
     assert http.get.call_count == 5 and not http.post.called
     def ready():
         return sum(r['ready'] for r in client.get('/api/accounts/health').get_json()['data'])
+    assert ready() == 1
+    # A negative recheck must not leave the previous 15-minute authorization
+    # usable, even if its expiry has not yet been reached.
+    http.get.side_effect = [reply({'scope': 'readonly', 'expires_in': 3600}), valid,
+                            reply({'items': [{'id': 'mine'}]})]
+    assert client.post(endpoint, json={'destination': True}).status_code == 422
+    assert ready() == 0 and not http.post.called
+    assert stored(auth_db, account).config['accessToken'] == 'secret-value'
+    assert client.post(endpoint, json={'destination': True}).status_code == 200
     assert ready() == 1
     with sqlite3.connect(auth_db.db) as conn:
         conn.execute("UPDATE publish_destination_readiness SET expires_at='2000-01-01 00:00:00'")
@@ -905,3 +915,62 @@ def test_paused_renewal_does_not_dirty_previous_release(tmp_path):
     (db.parent / 'unrelated.lock').touch()
     with pytest.raises(ValueError, match='dirty'):
         clean_revision(tmp_path)
+
+
+def test_paused_worker_cannot_start_external_maintenance(auth_db, monkeypatch):
+    from unittest.mock import AsyncMock
+    from myUtils import auto_renewal, credential_health
+    marker = auth_db.db.with_name('publish.pause')
+    monkeypatch.setenv('SAU_PAUSE_CLAIMS_FILE', str(marker))
+    marker.write_text('hold')
+    worker = PublishWorker(Mock(), db_path=auth_db.db)
+    worker._renewal_due = 0
+    account = add(auth_db, 'youtube', {'channelId': 'mine', 'refreshToken': 'saved'})
+    worker._refresh_account = Mock()
+    lock = Mock(side_effect=AssertionError('paused worker must not even open a lock'))
+    monkeypatch.setattr(auto_renewal, 'account_flight', lock)
+    worker._renew_due(account)
+    worker._refresh_account.assert_not_called()
+    probe = Mock()
+    monkeypatch.setattr(credential_health, 'run_sweep', probe)
+    asyncio.run(worker._run_maintenance_tick())
+    probe.assert_not_called()
+    with pytest.raises(ValueError, match='paused'):
+        auth_db.backend._run_account_token_refresh(account_id=account.id, db_path=auth_db.db, mode='auto')
+    async def drive():
+        worker._run_maintenance_tick = AsyncMock()
+        await worker._tick()
+        assert worker._maintenance_task is None
+        marker.unlink()
+        await worker._tick()
+        await worker._maintenance_task
+        worker._run_maintenance_tick.assert_awaited_once()
+        await worker._finish_shutdown()
+    asyncio.run(drive())
+
+
+@pytest.mark.parametrize('mode', ['auto', 'manual'])
+def test_meta_read_without_rotation_keeps_original_update_time(monkeypatch, mode):
+    mock_meta(monkeypatch, [page('p1')])
+    cfg = {'pageId': 'p1', 'accessToken': 'page-secret-p1', 'metaUserAccessToken': 'user',
+           'accessTokenUpdatedAt': future(-10)}
+    patch = token_maintenance.maintain_meta(cfg, 'facebook', mode=mode)
+    assert patch['lastConnectionCheckAt']
+    assert {'accessTokenUpdatedAt', 'lastAutoRefreshAt', 'lastManualRefreshAt'}.isdisjoint(patch)
+
+
+def test_account_status_distinguishes_renewal_wait_and_terminal_reconnect(auth_db):
+    client = auth_db.client
+    account = add(auth_db, 'youtube', {'accessToken': 'expired', 'refreshToken': 'renewable', 'channelId': 'one',
+        'accessTokenExpiresAt': future(-1), 'connectedAt': future(-8), 'lastAutoRefreshAt': future(-3),
+        'lastManualRefreshAt': future(-2), 'accessTokenUpdatedAt': future(-2), '_nextMaintenanceAttemptAt': future(1)})
+    card = client.get('/api/accounts').get_json()['data'][0]
+    assert card['connection']['status'] == 'renewal_pending' and card['connection']['nextRetryAt']
+    assert card['connection']['lastRefreshAt'] == account.config['lastManualRefreshAt']
+    assert not card['nativeCredentials']['reconnectRequired'] and not card['publishReadiness']['ready']
+    url = f'/admin/oauth/status?platform=youtube&accountId={account.id}'
+    assert client.get(url).get_json()['data']['recommendedAction'] == 'refresh'
+    token_state.commit_failure(account, token_state.provider_error('invalid_grant'), db_path=auth_db.db)
+    card = client.get('/api/accounts').get_json()['data'][0]
+    assert card['connection']['status'] == 'reconnect_required' and not card['connection']['nextRetryAt']
+    assert client.get(url).get_json()['data']['recommendedAction'] == 'reconnect'

@@ -279,6 +279,27 @@ describe('OAuth completion and account facts', () => {
     expect(state.toast).toContain('Connection saved')
     expect(popup.close).toHaveBeenCalledOnce()
   })
+  it('does not keep a green destination after a failed check and failed reload', async () => {
+    rows[0].connection = { status: 'connected' }
+    rows[0].publishReadiness = { ready: true, evidenceFresh: true, expiresAt: new Date(Date.now() + 60000).toISOString() }
+    const state = await open()
+    const acct = state.accounts[0]
+    expect(state.publishingReady(acct)).toBe(true)
+    api.verify.mockRejectedValueOnce(new Error('denied'))
+    api.accounts.mockRejectedValueOnce(new Error('offline'))
+    await state.verifyDestination(acct)
+    expect(state.publishingReady(state.accounts[0])).toBe(false)
+    expect(state.cookieStatusLabel(state.accounts[0])).toBe('Connected')
+    expect(state.checkMessages[11]).toContain('not confirmed')
+  })
+  it('shows pending renewal rather than asking for a second OAuth login', async () => {
+    rows[0].connection = { status: 'renewal_pending' }
+    rows[0].nativeCredentials = { state: 'expired', reconnectRequired: false, token: { mode: 'unknown' } }
+    const state = await open()
+    expect(state.cookieStatusLabel(state.accounts[0])).toBe('Renewal pending')
+    state.filter = 'attn'
+    expect(state.filteredAccounts.map(a => a.id)).toEqual([11])
+  })
   it('distinguishes a connected account from expired publish proof', async () => {
     rows[0].connection = { status: 'connected' }
     rows[0].publishReadiness = { ready: false, evidenceFresh: false, reasonCode: 'evidence_expired' }

@@ -100,11 +100,11 @@ def _parse_datetime(value: object) -> datetime | None:
         text = text[:-1] + "+00:00"
     try:
         parsed = datetime.fromisoformat(text)
-    except ValueError:
+        if parsed.tzinfo is None:
+            return parsed.replace(tzinfo=timezone.utc)
+        return parsed.astimezone(timezone.utc)
+    except (ValueError, OverflowError):
         return None
-    if parsed.tzinfo is None:
-        return parsed.replace(tzinfo=timezone.utc)
-    return parsed.astimezone(timezone.utc)
 
 
 def _connect(db_path: Path | str, *, read_only: bool = False) -> sqlite3.Connection:
@@ -247,12 +247,12 @@ def probe_drive(
     return {
         "status": "failed",
         "error_class": error_class,
-        "detail": stderr.replace("\n", " ")[:300] or f"rclone exit {completed.returncode}",
+        "detail": f"rclone about failed ({error_class}, exit {completed.returncode})",
     }
 
 
 _ACCOUNT_EXPIRY_KEYS = ("expires_at", "expiresAt", "expiry", "token_expires_at", "tokenExpiry")
-_ACCOUNT_RECONNECT_KEYS = ("needs_reconnect", "needsReconnect", "reconnect_required")
+_ACCOUNT_RECONNECT_KEYS = ('_needsReconnect', 'needs_reconnect', 'needsReconnect', 'reconnect_required')
 
 
 def probe_account(row: sqlite3.Row, *, now: datetime | None = None) -> dict:
@@ -264,26 +264,49 @@ def probe_account(row: sqlite3.Row, *, now: datetime | None = None) -> dict:
         config = {}
     if not isinstance(config, dict):
         config = {}
-    if any(bool(config.get(key)) for key in _ACCOUNT_RECONNECT_KEYS):
-        return {"status": "failed", "error_class": "auth", "expires_at": None,
-                "detail": "account is flagged for reconnect"}
-    expires_at = None
-    for key in _ACCOUNT_EXPIRY_KEYS:
-        parsed = _parse_datetime(config.get(key))
-        if parsed is not None:
-            expires_at = parsed
-            break
-    if expires_at is None:
-        return {"status": "unknown", "error_class": None, "expires_at": None,
-                "detail": "no token expiry recorded"}
-    if expires_at <= now:
-        return {"status": "failed", "error_class": "auth", "expires_at": expires_at,
-                "detail": f"token expired at {_iso(expires_at)}Z"}
-    if expires_at - now <= EXPIRY_WARNING:
-        return {"status": "warning", "error_class": "expiry", "expires_at": expires_at,
-                "detail": f"token expires in {(expires_at - now).total_seconds() / 3600:.1f}h"}
-    return {"status": "ok", "error_class": None, "expires_at": expires_at,
-            "detail": f"token valid until {_iso(expires_at)}Z"}
+    state = config.get('_nativeCredentialState')
+    if state == 'reconnect_required' or any(config.get(key) for key in _ACCOUNT_RECONNECT_KEYS):
+        return {'status': 'failed', 'error_class': 'auth', 'expires_at': None,
+                'detail': 'account is flagged for reconnect'}
+    # This is a stored deadline check, not proof of identity or publish access.
+    # Never need to decrypt credentials to determine that rotation is configured.
+    platform = row['platform'] if 'platform' in row.keys() else None
+    renewable = platform in ('twitter', 'youtube', 'tiktok') and bool(
+        config.get('refreshToken') or config.get('refreshTokenEnv'))
+    access = None
+    if config.get('accessTokenExpiryMode') != 'never':
+        access = _parse_datetime(config.get('accessTokenExpiresAt'))
+        if 'accessTokenExpiresAt' not in config:
+            access = next((t for key in _ACCOUNT_EXPIRY_KEYS if (t := _parse_datetime(config.get(key)))), None)
+    deadlines = [('refresh token', 'refreshTokenExpiresAt'), ('data access', 'dataAccessExpiresAt'),
+                 ('Meta user data access', 'metaUserDataAccessExpiresAt')]
+    if config.get('metaTokenExpiryMode') != 'never':
+        deadlines.append(('Meta user token', 'metaUserAccessTokenExpiresAt'))
+    hard = [(t, name) for name, key in deadlines if (t := _parse_datetime(config.get(key)))]
+    if access and not renewable:
+        hard.append((access, 'access token'))
+    deadline, name = min(hard, default=(None, None))
+    earliest = min((t for t in (access, deadline) if t), default=None)
+    if deadline and deadline <= now:
+        return {'status': 'failed', 'error_class': 'auth', 'expires_at': deadline,
+                'detail': f'{name} expired at {_iso(deadline)}Z'}
+    if state == 'configuration_required':
+        return {'status': 'failed', 'error_class': 'configuration', 'expires_at': earliest,
+                'detail': 'check the native OAuth application configuration'}
+    if access and access <= now:
+        return {'status': 'warning', 'error_class': 'renewal', 'expires_at': access,
+                'detail': 'access expired; check automatic renewal in Accounts'}
+    if deadline and deadline - now <= EXPIRY_WARNING:
+        return {'status': 'warning', 'error_class': 'expiry', 'expires_at': deadline,
+                'detail': f'{name} expires in {(deadline - now).total_seconds() / 3600:.1f}h'}
+    if state == 'warning' or config.get('_maintenanceFailures') or config.get('_tokenSelfCheckFailures'):
+        return {'status': 'warning', 'error_class': 'renewal', 'expires_at': earliest,
+                'detail': 'last credential check was inconclusive; check renewal status in Accounts'}
+    if not earliest or (not access and config.get('accessTokenExpiryMode') != 'never'):
+        return {'status': 'unknown', 'error_class': None, 'expires_at': earliest,
+                'detail': 'no known access token expiry; validity not inferred'}
+    return {'status': 'ok', 'error_class': None, 'expires_at': earliest,
+            'detail': f'next stored deadline {_iso(earliest)}Z; not a live grant check'}
 
 
 # ------------------------------------------------------------------ persistence
@@ -319,7 +342,7 @@ def _send_alert(subject: str, body: str) -> None:
         from myUtils import ops_alerts
         ops_alerts.send_ops_alert(subject=subject, body=body)
     except Exception as exc:  # noqa: BLE001 - alerting must never break a probe
-        _log.warning("credential canary: alert could not be sent: %r", exc)
+        _log.warning('credential canary: alert could not be sent: %s', type(exc).__name__)
 
 
 def run_sweep(
@@ -345,10 +368,14 @@ def run_sweep(
     transitions: list[dict] = []
     checked = 0
     try:
-        last = _parse_datetime(_state_get(conn, STATE_KEY))
-        if not force and last is not None and (now - last) < timedelta(seconds=interval):
-            return {"skipped": True, "checked": 0, "transitions": []}
-        _state_set(conn, STATE_KEY, _iso(now), now)
+        # Atomically reserve this interval across the worker and monitor.
+        # Release SQLite before rclone, provider calls or notifications.
+        with conn:
+            conn.execute('BEGIN IMMEDIATE')
+            last = _parse_datetime(_state_get(conn, STATE_KEY))
+            if not force and last is not None and timedelta(0) <= now - last < timedelta(seconds=interval):
+                return {'skipped': True, 'checked': 0, 'transitions': []}
+            _state_set(conn, STATE_KEY, _iso(now), now)
 
         config_path = Path(config_path or os.environ.get("RCLONE_CONFIG") or DEFAULT_RCLONE_CONFIG)
         remotes = [r for r in inspect_rclone_config(config_path) if r["type"] == "drive"]
@@ -387,31 +414,26 @@ def run_sweep(
                     alert("[SAU] Drive credential recovered",
                           f"Scope: {scope}\nDetail: {result['detail']}")
 
-        accounts = conn.execute(
-            "SELECT id, platform, account_name, config_json FROM accounts WHERE enabled=1 ORDER BY id"
-        ).fetchall()
+        fields = {r[1] for r in conn.execute('PRAGMA table_info(accounts)')}
+        mode = 'auth_type' if 'auth_type' in fields else 'NULL AS auth_type'
+        accounts = conn.execute(f'SELECT id, platform, {mode}, config_json FROM accounts WHERE enabled=1 ORDER BY id').fetchall()
         for account in accounts:
             scope = f"account:{account['id']}"
             result = probe_account(account, now=now)
-            if result["status"] == "unknown":
+            if result['status'] == 'unknown' and account['auth_type'] != 'oauth' and _previous(conn, scope) is None:
                 continue
             before = _persist(conn, scope, str(account["platform"]), result, now)
             checked += 1
-            if before is not None and before["status"] == result["status"]:
+            if before is not None and before['status'] == result['status'] and before['error_class'] == result['error_class']:
                 continue
             transitions.append({"scope": scope, "from": before["status"] if before else None,
                                 "to": result["status"], "detail": result.get("detail")})
-            if result["status"] == "failed":
-                alert(
-                    f"[SAU] {account['platform']} account {account['id']} credential failed",
-                    f"Scope: {scope}\nDetail: {result['detail']}\n\nRe-authorise this account; "
-                    "do not wait for the next publish attempt.",
-                )
-            elif result["status"] == "warning":
-                alert(
-                    f"[SAU] {account['platform']} account {account['id']} token expires soon",
-                    f"Scope: {scope}\nDetail: {result['detail']}",
-                )
+            if result['status'] in ('failed', 'warning'):
+                category = result['error_class']
+                title = {'renewal': 'renewal needs attention', 'configuration': 'configuration required',
+                         'expiry': 'credential expires soon', 'auth': 'credential failed'}[category]
+                alert(f"[SAU] {account['platform']} account {account['id']} {title}",
+                      f"Scope: {scope}\nDetail: {result['detail']}\nCheck the native connection in Accounts.")
         return {"skipped": False, "checked": checked, "transitions": transitions}
     finally:
         conn.close()
@@ -428,7 +450,9 @@ def status_rows(db_path: Path | str = DEFAULT_DB) -> list[dict]:
     try:
         rows = conn.execute(
             "SELECT scope_key, kind, status, checked_at, expires_at, error_class, detail "
-            "FROM credential_probes ORDER BY status <> 'ok' DESC, kind, scope_key"
+            "FROM credential_probes WHERE scope_key NOT LIKE 'account:%' OR EXISTS "
+            "(SELECT 1 FROM accounts WHERE enabled=1 AND id=CAST(substr(scope_key,9) AS INTEGER)) "
+            "ORDER BY status <> 'ok' DESC, kind, scope_key"
         ).fetchall()
     except sqlite3.Error:
         return []

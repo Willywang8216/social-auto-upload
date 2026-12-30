@@ -166,14 +166,18 @@ def verify_native_destination(account, *, settings=None, db_path, session=None, 
         capabilities = ["video", "image", "carousel"]
         limits["video_max_seconds"] = data["max_video_post_duration_sec"]
     elif platform == "youtube":
+        from datetime import timedelta
+        requested_at = publish_readiness._now()
         response = http.get("https://oauth2.googleapis.com/tokeninfo", params={"access_token": token})
         prepared_publishers._raise_for_status(response)
         grant = prepared_publishers._response_payload(response)
         scopes = set(str(grant.get("scope") or "").split())
         write_scopes = {"https://www.googleapis.com/auth/youtube.upload", "https://www.googleapis.com/auth/youtube",
                         "https://www.googleapis.com/auth/youtube.force-ssl"}
-        if not scopes & write_scopes or int(grant.get("expires_in") or 0) <= 0:
+        lifetime = str(grant.get('expires_in') or '')
+        if not scopes & write_scopes or not lifetime.isdecimal() or int(lifetime) <= 0:
             raise ValueError("YouTube current token has no verified publishing grant")
+        expiry = (requested_at + timedelta(seconds=min(int(lifetime), publish_readiness.DEFAULT_MAX_AGE_SECONDS))).isoformat()
         client = prepared_publishers._config_value(config, "clientId")
         if client and grant.get("aud") != client:
             raise ValueError("YouTube token audience does not match selected client")

@@ -1800,6 +1800,9 @@ def _run_account_connection_check(*, account_id: int, db_path: Path):
 
 def _run_account_token_refresh(*, account_id: int, db_path: Path, mode: str = 'manual', snapshot=None, skew=300):
     from myUtils.auto_renewal import account_flight
+    from myUtils.runtime import claims_paused
+    if claims_paused(db_path):
+        raise ValueError('Token renewal paused during maintenance; retry after activation')
     account = profile_registry.get_account(account_id, db_path=db_path)
     with account_flight(account, db_path) as acquired:
         if not acquired:
@@ -1811,6 +1814,8 @@ def _run_account_token_refresh(*, account_id: int, db_path: Path, mode: str = 'm
             raise token_state.StaleCredentialUpdate()
         if snapshot is not None and not _is_refreshable_account_stale(current, skew_seconds=skew):
             raise ValueError('Account no longer due for refresh')
+        if claims_paused(db_path):
+            raise ValueError('Token renewal paused during maintenance; retry after activation')
         return _refresh_locked(current, db_path=db_path, mode=mode)
 
 
@@ -2053,10 +2058,11 @@ def _is_refreshable_account_stale(account: profile_registry.Account, *, skew_sec
         from myUtils import sociamonials_fallback
         if sociamonials_fallback.prefers_sociamonials(account, platform=account.platform):
             return False
-    if not getattr(account, 'enabled', True) or config.get('_needsReconnect'):
+    if (not getattr(account, 'enabled', True) or config.get('_needsReconnect')
+            or config.get('_nativeCredentialState') == 'reconnect_required'):
         return False
     if account.platform in {'twitter', 'tiktok', 'youtube'} and not config.get('accessTokenExpiresAt'):
-        last = token_state.parse_time(config.get('lastAutoRefreshAt') or config.get('lastManualRefreshAt'))
+        last = token_state.latest_refresh(config)
         if last and timedelta(0) <= token_state.utc_now() - last < timedelta(minutes=15):
             return False
     if profile_registry.effective_auth_type(config, account.auth_type, account.platform) == 'cookie':
@@ -2926,7 +2932,8 @@ def oauth_admin_status():
     last_callback = next((event for event in events if event.action == 'oauth_callback'), None)
     last_refresh = next((event for event in events if event.action == 'refresh_token'), None)
     account_payload = _account_payload(account) if account is not None else None
-    native = token_state.native_state(account) if account is not None else None
+    from myUtils.account_connection import display_native
+    native = display_native(account) if account is not None else None
     route = token_state.publishing_route(account, native) if native is not None else None
     expiry = None
     recommended_action = ''
