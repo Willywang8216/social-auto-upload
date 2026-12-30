@@ -16,7 +16,19 @@ def grant_lock(account_id, db_path):
     releases the OS lock automatically. Keep the empty inode for future users.
     """
     db = Path(db_path).resolve()
-    with db.with_name(f'.{db.name}.renew-{int(account_id)}.lock').open('a+b') as handle:
+    # In the deployed layout both roles mount the same logs/ and db/.
+    # A new file beside db/database.db dirties the *previous* release tree
+    # during paused verification. Never relax the deployer's clean-tree gate.
+    directory = db.parent
+    if directory.name == 'db':
+        directory = directory.parent / 'logs' / 'oauth-locks'
+        directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+        if directory.resolve() != directory:
+            raise ValueError('OAuth lock directory must not be aliased')
+    path = directory / f'.{db.name}.renew-{int(account_id)}.lock'
+    if path.is_symlink():
+        raise ValueError('Invalid OAuth lock path')
+    with path.open('a+b') as handle:
         try:
             if os.name == 'nt':
                 import msvcrt

@@ -877,3 +877,31 @@ def test_analytics_never_exchanges_tokens(monkeypatch, platform, key, listing):
     account.config['accessTokenExpiresAt'] = future(-1)
     with pytest.raises(ValueError, match='expired'):
         analytics_sync._SYNC_FUNCTIONS[platform](account, None, session)
+
+
+def test_paused_renewal_does_not_dirty_previous_release(tmp_path):
+    import subprocess
+    from myUtils.auto_renewal import grant_lock
+    from scripts.release_checks import clean_revision
+
+    def git(*args):
+        return subprocess.check_output(['git', '-C', str(tmp_path), *args], text=True).strip()
+
+    git('init', '-q')
+    (tmp_path / '.gitignore').write_bytes((Path(__file__).parents[1] / '.gitignore').read_bytes())
+    git('add', '.gitignore')
+    git('-c', 'user.name=fixture', '-c', 'user.email=test@example.invalid',
+        '-c', 'commit.gpgsign=false', 'commit', '-qm', 'baseline')
+    db = tmp_path / 'db' / 'database.db'
+    db.parent.mkdir()
+    db.touch()
+    (db.parent / 'publish.pause').write_text('candidate')
+    baseline = clean_revision(tmp_path)
+    with grant_lock(1, db) as first, grant_lock(1, db) as contender, grant_lock(2, db) as other:
+        assert first and not contender and other
+        assert clean_revision(tmp_path) == baseline
+    assert len(list((tmp_path / 'logs' / 'oauth-locks').glob('*.lock'))) == 2
+    assert clean_revision(tmp_path) == baseline
+    (db.parent / 'unrelated.lock').touch()
+    with pytest.raises(ValueError, match='dirty'):
+        clean_revision(tmp_path)
