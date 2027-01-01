@@ -94,9 +94,10 @@ def mock_instagram_exchange(monkeypatch, identity='ig-direct'):
     monkeypatch.setattr(meta_auth, 'exchange_code_for_token', Mock(side_effect=AssertionError('wrong OAuth route')))
 
 
-def start_instagram(env, account):
+def start_instagram(env, account, username='@Direct_User'):
     response = env.client.post('/oauth/meta/start', json={
-        'accountId': account.id, 'profileId': account.profile_id, 'authMode': 'instagram_login'})
+        'accountId': account.id, 'profileId': account.profile_id, 'authMode': 'instagram_login',
+        'expectedInstagramUsername': username})
     assert response.status_code == 200
     return response.get_json()['data']['state']
 
@@ -142,6 +143,32 @@ def test_instagram_login_reauth_wrong_identity_never_overwrites(auth_db, monkeyp
     response = auth_db.client.get('/oauth/meta/callback', query_string={'state': state, 'code': 'synthetic'})
     assert response.status_code == 400
     assert stored(auth_db, account).config == account.config
+
+
+def test_instagram_login_rejects_other_browser_account_on_source_switch(auth_db, monkeypatch):
+    mock_instagram_exchange(monkeypatch)
+    account = add(auth_db, 'instagram', config={
+        'accessToken': 'original-page-token', 'pageId': 'page-1', 'igUserId': 'facebook-ig-1'})
+    state = start_instagram(auth_db, account, 'intended_user')
+    response = auth_db.client.get('/oauth/meta/callback', query_string={
+        'state': state, 'code': 'synthetic', 'expectedInstagramUsername': 'direct_user'})
+    assert response.status_code == 400
+    assert 'different username' in response.get_data(as_text=True)
+    assert stored(auth_db, account).config == account.config
+    with sqlite3.connect(auth_db.db) as conn:
+        assert conn.execute('SELECT status FROM meta_oauth_requests WHERE state_token=?', (state,)).fetchone()[0] == 'error'
+
+
+@pytest.mark.parametrize('username', [None, '', 'https://instagram.com/direct_user', 'direct_user@example.invalid'])
+def test_instagram_login_invalid_expected_username_never_starts(auth_db, username):
+    account = add(auth_db, 'instagram')
+    response = auth_db.client.post('/oauth/meta/start', json={
+        'accountId': account.id, 'profileId': account.profile_id, 'authMode': 'instagram_login',
+        'expectedInstagramUsername': username})
+    assert response.status_code == 400
+    assert 'Instagram username' in response.get_json()['msg']
+    with sqlite3.connect(auth_db.db) as conn:
+        assert conn.execute('SELECT COUNT(*) FROM meta_oauth_requests WHERE account_id=?', (account.id,)).fetchone()[0] == 0
 
 
 @pytest.mark.parametrize('status,code,reconnect', [(400, 190, True), (429, 4, False)])

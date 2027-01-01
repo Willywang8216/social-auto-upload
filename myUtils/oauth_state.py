@@ -65,7 +65,8 @@ def _bound_account(conn, state, *, authorize=False, workspace_id=None, principal
     return account
 
 
-def create(provider, account, *, state_token, redirect_uri, scopes, db_path, principal_id=None, code_verifier=None):
+def create(provider, account, *, state_token, redirect_uri, scopes, db_path, principal_id=None,
+           code_verifier=None, expected_instagram_username=None):
     table = _table(provider)
     if account.platform not in ({'facebook', 'instagram'} if provider == 'meta' else {provider}):
         raise OAuthStateError('OAuth target platform mismatch')
@@ -83,6 +84,8 @@ def create(provider, account, *, state_token, redirect_uri, scopes, db_path, pri
         binding = {'accountId': account.id, 'profileId': account.profile_id,
                    'workspaceId': account.workspace_id, 'platform': account.platform,
                    'principalId': principal_id, 'fingerprint': token_state.fingerprint(account)}
+        if expected_instagram_username is not None:
+            binding['expectedInstagramUsername'] = expected_instagram_username
         columns = ['state_token', 'profile_id', 'account_id', 'account_name', 'redirect_uri',
                    'scopes_json', 'status', 'result_json']
         values = [state_token, account.profile_id, account.id, account.account_name, redirect_uri,

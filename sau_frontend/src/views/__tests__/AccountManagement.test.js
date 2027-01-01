@@ -103,6 +103,32 @@ describe('AccountManagement bounded OAuth', () => {
     expect(state.oauthBusy).toBe(true)
   })
 
+  it('binds the exact Instagram card to the explicitly entered handle', async () => {
+    rows = [account(11, 1, 'instagram'), account(22, 2, 'instagram')]
+    const state = await open()
+    state.onReauth(state.accounts[1])
+    state.connectAuthMode = 'instagram_login'
+    await flush()
+    expect(textContent(view.root)).toContain('要連接的 Instagram 帳號')
+    await state.doOAuthConnect()
+    expect(api.meta).not.toHaveBeenCalled()
+    expect(window.open).not.toHaveBeenCalled()
+    state.connectIgUsername = ' @Second.IG '
+    await state.doOAuthConnect()
+    expect(api.meta).toHaveBeenCalledWith({ accountId: 22, profileId: 2, accountName: 'same-name',
+      authMode: 'instagram_login', expectedInstagramUsername: 'second.ig' })
+    expect(api.threads).not.toHaveBeenCalled()
+  })
+
+  it('keeps Instagram via Facebook Pages available without a handle', async () => {
+    rows = [account(11, 1, 'instagram')]
+    const state = await open()
+    state.onReauth(state.accounts[0])
+    await state.doOAuthConnect()
+    expect(api.meta).toHaveBeenCalledWith({ accountId: 11, profileId: 1, accountName: 'same-name',
+      authMode: 'facebook_login' })
+  })
+
   it('does not guess another account when a clicked record disappears or moves profile', async () => {
     const state = await open()
     state.onReauth(state.accounts[1])

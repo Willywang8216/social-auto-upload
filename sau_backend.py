@@ -2522,12 +2522,14 @@ def _start_bound_oauth(provider):
             scopes = list(meta_auth.default_scopes_for_platform(account.platform) if provider == 'meta' else threads_auth.DEFAULT_SCOPES)
         scopes = [str(scope) for scope in scopes]
         if provider == 'meta' and account.platform == 'instagram' and auth_mode in {'instagram_login', 'instagram'}:
+            expected_username = instagram_login_auth.normalize_username(data.get('expectedInstagramUsername'))
             scopes = list(instagram_login_auth.DEFAULT_SCOPES)
             state_token = instagram_login_auth.build_state(account.id)
             authorize_url = instagram_login_auth.build_authorize_url(
                 state=state_token, redirect_uri=redirect_uri, scopes=tuple(scopes))
             oauth_state.create(provider, account, state_token=state_token, redirect_uri=redirect_uri,
-                               scopes=scopes, principal_id=_oauth_principal_id(), db_path=db_path)
+                               scopes=scopes, principal_id=_oauth_principal_id(), db_path=db_path,
+                               expected_instagram_username=expected_username)
             _record_bound_oauth_event(account, action='oauth_start', status='ok', db_path=db_path)
             callback = urlsplit(redirect_uri)
             return jsonify({'code': 200, 'msg': 'ok', 'data': {
@@ -2655,6 +2657,9 @@ def meta_oauth_callback():
         if not code:
             raise oauth_state.OAuthStateError('Meta callback did not include an authorization code')
         if instagram_login_auth.is_instagram_login_state(state_token):
+            expected_username = request_state.result['binding'].get('expectedInstagramUsername')
+            if not expected_username:
+                raise oauth_state.OAuthStateError('Start Instagram authorization again and enter the intended username')
             short_payload = instagram_login_auth.exchange_code(
                 code=code, redirect_uri=request_state.redirect_uri)
             short_token = str(short_payload.get('access_token') or '').strip()
@@ -2662,7 +2667,7 @@ def meta_oauth_callback():
             access_token = str(long_payload.get('access_token') or '').strip()
             me = instagram_login_auth.fetch_me(access_token=access_token)
             patch = instagram_login_auth.credential_patch(
-                account.config or {}, long_payload, me, request_state.scopes)
+                account.config or {}, long_payload, me, request_state.scopes, expected_username=expected_username)
             updated, result = oauth_state.finish('meta', state_token, patch, db_path=db_path)
             _record_bound_oauth_event(updated, action='oauth_callback', status='ok', db_path=db_path)
             return Response(_render_oauth_closer(

@@ -37,14 +37,16 @@ class FakeSession:
                                      "media_count": 3})
 
 
-def test_authorize_url_uses_instagram_app_and_business_scopes(monkeypatch):
+def test_authorize_url_reuses_session_and_keeps_instagram_business_scopes(monkeypatch):
     monkeypatch.setenv("META_INSTAGRAM_APP_ID", "1402120035014079")
     monkeypatch.setenv("META_INSTAGRAM_APP_SECRET", "secret")
     url = ig.build_authorize_url(state="ig_login:139:nonce")
     query = parse_qs(urlsplit(url).query)
     assert urlsplit(url).netloc == "www.instagram.com"
     assert query["client_id"] == ["1402120035014079"]
-    assert query["force_reauth"] == ["true"]
+    assert 'force_reauth' not in query and 'force_authentication' not in query
+    assert query['redirect_uri'] == [ig.default_redirect_uri()]
+    assert query['response_type'] == ['code']
     assert "instagram_business_content_publish" in query["scope"][0]
     assert query["state"] == ["ig_login:139:nonce"]
 

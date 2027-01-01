@@ -422,6 +422,13 @@
                   用 Facebook 登入連接（經粉專）
                 </label>
               </div>
+              <label v-if="connectData.platform === 'instagram' && connectAuthMode === 'instagram_login'"
+                     style="width:100%;display:grid;gap:6px;margin-bottom:12px;font-size:13px">
+                要連接的 Instagram 帳號
+                <input v-model="connectIgUsername" autocomplete="off" autocapitalize="none"
+                       spellcheck="false" maxlength="31" placeholder="例如：your.instagram" :disabled="oauthBusy" />
+                <small>先在同一個瀏覽器登入這個 IG。若 Meta 顯示另一個帳號，請切換後再授權。</small>
+              </label>
               <div class="qr-box" style="display:flex;align-items:center;justify-content:center">
                 <component :is="icons.oauth" :width="36" :height="36" />
               </div>
@@ -1086,6 +1093,7 @@ const runHealthCheck = async () => {
 const showConnect = ref(false)
 const connectMethod = ref('qr')
 const connectAuthMode = ref('facebook_login')
+const connectIgUsername = ref('')
 const connectData = ref({ platform: null, account: '', accountId: null, profile: '', profileId: null, paste: '', config: {} })
 const connectProfiles = ref([])
 let oauthCleanup = null
@@ -1148,6 +1156,7 @@ const openConnect = (initial = {}) => {
     config: {},
   }
   connectAuthMode.value = initial.authMode || 'facebook_login'
+  connectIgUsername.value = ''
   // Default to OAuth for platforms that support it; remaining manual-capable
   // platforms (bluesky, telegram, discord…) default to the "Configure
   // manually" tab; only cookie-first platforms fall back to QR/browser login.
@@ -1174,12 +1183,19 @@ const doOAuthConnect = async () => {
   const { platform, accountId: clickedId, profileId: chosenProfile, account } = connectData.value
   const accountName = account.trim()
   if (chosenProfile == null || !accountName) return flash('Select a specific profile and account name first')
+  const directInstagram = platform === 'instagram' && connectAuthMode.value === 'instagram_login'
+  const expectedUsername = connectIgUsername.value.trim().replace(/^@/, '').toLowerCase()
+  if (directInstagram && !/^[a-z0-9._]{1,30}$/.test(expectedUsername)) return flash('請輸入要連接的 Instagram 帳號（不是網址或 email）')
   let flow
   try {
     flow = openOAuthWindow({
       onEnd: () => { oauthBusy.value = false; oauthCleanup = null },
       onNotice: text => { oauthNotice.value = text; if (text.startsWith('Selection not saved')) flash(text) },
-      onError: text => { oauthNotice.value = text; flash(text) },
+      onError: text => {
+        const notice = directInstagram ? `${text} 請確認 Meta 顯示的是 @${expectedUsername}。` : text
+        oauthNotice.value = notice
+        flash(notice)
+      },
       onSaved: async () => {
         showConnect.value = false
         oauthNotice.value = ''
@@ -1218,7 +1234,8 @@ const doOAuthConnect = async () => {
     }
 
     const payload = { accountId, accountName, profileId }
-    if (platform === 'instagram') payload.authMode = connectAuthMode.value
+    if (platform === 'instagram') payload.authMode = directInstagram ? 'instagram_login' : 'facebook_login'
+    if (directInstagram) payload.expectedInstagramUsername = expectedUsername
     const api = { tiktok: tiktokApi, facebook: metaApi, instagram: metaApi, threads: threadsApi,
       youtube: youtubeApi, twitter: twitterApi }[platform]
     if (!api) throw new Error('OAuth is not supported for this platform')

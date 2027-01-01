@@ -8,6 +8,7 @@ business account) remains the default and is untouched.
 from __future__ import annotations
 
 import os
+import re
 import secrets
 from datetime import datetime, timedelta, timezone
 from typing import Any
@@ -74,11 +75,18 @@ def is_instagram_login_state(state: str) -> bool:
     return str(state or "").startswith(STATE_PREFIX)
 
 
+def normalize_username(value: str | None) -> str:
+    username = value.strip().removeprefix('@').lower() if isinstance(value, str) else ''
+    if not re.fullmatch(r'[a-z0-9._]{1,30}', username):
+        raise ValueError('Enter the Instagram username you intend to connect (not an email or profile URL)')
+    return username
+
+
 def build_authorize_url(*, state: str, redirect_uri: str | None = None,
                         scopes: tuple[str, ...] | list[str] = DEFAULT_SCOPES) -> str:
     from urllib.parse import urlencode
+    # Let Instagram reuse the browser session. Do not force a password prompt.
     return f"{AUTHORIZE_URL}?{urlencode({
-        'force_reauth': 'true',
         'client_id': _required_env(CLIENT_ID_ENV),
         'redirect_uri': redirect_uri or default_redirect_uri(),
         'response_type': 'code',
@@ -169,13 +177,16 @@ def _expiry(expires_in) -> tuple[str, str, int]:
 
 
 def credential_patch(config: dict[str, Any], token_payload: dict[str, Any], me: dict[str, Any],
-                     scopes: list[str] | tuple[str, ...]) -> dict[str, Any]:
+                     scopes: list[str] | tuple[str, ...], *, expected_username: str | None = None) -> dict[str, Any]:
     access_token = str(token_payload.get("access_token") or "").strip()
     if not access_token:
         raise InstagramLoginError("Instagram returned no credential")
     user_id, username = (str(me.get(key) or "").strip() for key in ("user_id", "username"))
     if not user_id or not username:
         raise InstagramLoginError("Instagram did not return a stable account identity")
+    if expected_username and username.lower() != expected_username:
+        raise InstagramLoginError('Instagram returned a different username. Switch to the intended Instagram account and try again.',
+                                  code='identity_mismatch', terminal=True, kind='identity')
     same_source = config.get("authMode") == "instagram_login"
     expected = str(config.get("igUserId") or "").strip()
     if same_source and ((expected and user_id != expected) or (config.get("accessToken") and not expected)):
