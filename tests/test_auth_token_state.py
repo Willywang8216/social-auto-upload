@@ -14,6 +14,7 @@ from unittest.mock import Mock
 import pytest
 
 from myUtils import meta_auth, threads_auth, profiles, token_state, token_maintenance, oauth_state
+from myUtils import instagram_login_auth as ig_auth
 from myUtils.worker import PublishWorker
 
 
@@ -79,6 +80,105 @@ def page(page_id, ig_id=None):
     if ig_id:
         result['instagram_business_account'] = {'id': ig_id, 'username': 'synthetic_' + ig_id}
     return result
+
+
+def mock_instagram_exchange(monkeypatch, identity='ig-direct'):
+    monkeypatch.setenv(ig_auth.CLIENT_ID_ENV, 'ig-app')
+    monkeypatch.setenv(ig_auth.CLIENT_SECRET_ENV, 'ig-app-secret')
+    monkeypatch.setattr(ig_auth, 'exchange_code', Mock(return_value={'access_token': 'ig-short-secret'}))
+    monkeypatch.setattr(ig_auth, 'exchange_long_lived', Mock(return_value={
+        'access_token': 'ig-long-secret', 'expires_in': 5184000}))
+    monkeypatch.setattr(ig_auth, 'fetch_me', Mock(return_value={
+        'user_id': identity, 'username': 'direct_user', 'account_type': 'BUSINESS',
+        'followers_count': 0, 'media_count': 12}))
+    monkeypatch.setattr(meta_auth, 'exchange_code_for_token', Mock(side_effect=AssertionError('wrong OAuth route')))
+
+
+def start_instagram(env, account):
+    response = env.client.post('/oauth/meta/start', json={
+        'accountId': account.id, 'profileId': account.profile_id, 'authMode': 'instagram_login'})
+    assert response.status_code == 200
+    return response.get_json()['data']['state']
+
+
+@pytest.mark.parametrize('old_config', [{}, {
+    'accessToken': 'page-token', 'metaUserAccessToken': 'fb-user-token',
+    'pageId': 'old-page', 'igUserId': 'old-facebook-ig', 'metaUserDataAccessExpiresAt': '2001-01-01',
+    'dataAccessExpiresAt': '2001-01-01', 'connectedAt': '2001-01-01',
+}])
+def test_instagram_login_callback_persists_verified_credential(auth_db, monkeypatch, old_config):
+    mock_instagram_exchange(monkeypatch)
+    unrelated = add(auth_db, 'facebook', config={'accessToken': 'unrelated-token', 'pageId': 'another-page'})
+    account = add(auth_db, 'instagram', config=old_config)
+    state = start_instagram(auth_db, account)
+    response = auth_db.client.get('/oauth/meta/callback', query_string={'state': state, 'code': 'synthetic'})
+    assert response.status_code == 200
+    assert response.headers['Cache-Control'] == 'no-store'
+    html = response.get_data(as_text=True)
+    assert "type: 'sau:meta-oauth', ok: true" in html
+    assert 'ig-long-secret' not in html and 'ig-short-secret' not in html
+    ig_auth.fetch_me.assert_called_once_with(access_token='ig-long-secret')
+    updated = stored(auth_db, account)
+    cfg = updated.config
+    assert updated.auth_type == 'oauth'
+    assert cfg['authMode'] == cfg['credentialSource'] == 'instagram_login'
+    assert cfg['igUserId'] == 'ig-direct' and cfg['instagramUserName'] == 'direct_user'
+    assert cfg['accessToken'] == 'ig-long-secret'
+    assert cfg['instagramAccountType'] == 'BUSINESS' and cfg['followersCount'] == 0 and cfg['mediaCount'] == 12
+    assert token_state.native_state(updated)['state'] == 'valid'
+    assert not any(cfg.get(key) for key in ('pageId', 'metaUserAccessToken', 'metaUserDataAccessExpiresAt', 'dataAccessExpiresAt'))
+    assert stored(auth_db, unrelated).config == unrelated.config
+    with sqlite3.connect(auth_db.db) as conn:
+        assert conn.execute('SELECT status FROM meta_oauth_requests WHERE state_token=?', (state,)).fetchone()[0] == 'completed'
+        raw_cfg = conn.execute('SELECT config_json FROM accounts WHERE id=?', (account.id,)).fetchone()[0]
+        assert 'ig-long-secret' not in raw_cfg
+
+
+def test_instagram_login_reauth_wrong_identity_never_overwrites(auth_db, monkeypatch):
+    mock_instagram_exchange(monkeypatch, 'wrong-ig-id')
+    account = add(auth_db, 'instagram', config={
+        'authMode': 'instagram_login', 'accessToken': 'original-credential', 'igUserId': 'original-ig-id'})
+    state = start_instagram(auth_db, account)
+    response = auth_db.client.get('/oauth/meta/callback', query_string={'state': state, 'code': 'synthetic'})
+    assert response.status_code == 400
+    assert stored(auth_db, account).config == account.config
+
+
+@pytest.mark.parametrize('status,code,reconnect', [(400, 190, True), (429, 4, False)])
+def test_instagram_login_health_classifies_provider_response(auth_db, monkeypatch, status, code, reconnect):
+    provider = Mock()
+    provider.get.return_value = Mock(status_code=status, json=Mock(return_value={
+        'error': {'code': code, 'message': 'provider says do not expose TEST-SECRET-BODY'}}))
+    monkeypatch.setattr(ig_auth, '_get_session', lambda session=None: provider)
+    account = add(auth_db, 'instagram', config={
+        'authMode': 'instagram_login', 'accessToken': 'ig-health-credential',
+        'igUserId': 'ig-direct', 'accessTokenExpiresAt': future()})
+    response = auth_db.client.post(f'/accounts/{account.id}/check-connection')
+    assert response.status_code != 200
+    assert 'TEST-SECRET-BODY' not in response.get_data(as_text=True)
+    assert [call.args[0] for call in provider.get.call_args_list] == [ig_auth.ME_URL]
+    cfg = stored(auth_db, account).config
+    assert bool(cfg.get('_needsReconnect')) == reconnect
+    assert cfg['_nativeCredentialState'] == ('reconnect_required' if reconnect else 'warning')
+    assert cfg['accessToken'] == 'ig-health-credential' and cfg['igUserId'] == 'ig-direct'
+
+
+def test_instagram_login_worker_refresh_persists_exact_identity(auth_db, monkeypatch):
+    account = add(auth_db, 'instagram', config={
+        'authMode': 'instagram_login', 'accessToken': 'before-refresh',
+        'igUserId': 'ig-direct', 'accessTokenExpiresAt': future(1)})
+    assert token_maintenance.meta_maintenance_due(account.config)
+    refresh = Mock(return_value={'access_token': 'after-refresh', 'expires_in': 5184000})
+    me = Mock(return_value={'user_id': 'ig-direct'})
+    monkeypatch.setattr(ig_auth, 'refresh_long_lived', refresh)
+    monkeypatch.setattr(ig_auth, 'fetch_me', me)
+    PublishWorker(lambda *a: None, db_path=auth_db.db)._refresh_account(account)
+    refresh.assert_called_once_with(access_token='before-refresh', session=None)
+    me.assert_called_once_with(access_token='after-refresh', session=None)
+    cfg = stored(auth_db, account).config
+    assert cfg['accessToken'] == 'after-refresh' and cfg['lastAutoRefreshAt']
+    assert cfg['igUserId'] == 'ig-direct' and cfg['_nativeCredentialState'] == 'verified'
+    assert not token_maintenance.meta_maintenance_due(cfg)
 
 
 @pytest.mark.parametrize('flow', ['oauth', 'manual', 'worker'])

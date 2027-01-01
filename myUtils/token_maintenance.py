@@ -28,7 +28,8 @@ def self_check_due(config, *, healthy_hours=None, retry_hours=None) -> bool:
 
 
 def meta_maintenance_due(config, *, margin_seconds=7 * 86400) -> bool:
-    if config.get('_needsReconnect') or not config.get('metaUserAccessToken'):
+    direct = config.get('authMode') == 'instagram_login'
+    if config.get('_needsReconnect') or not config.get('accessToken' if direct else 'metaUserAccessToken'):
         return False
     retry = token_state.parse_time(config.get('_nextMaintenanceAttemptAt'))
     now = token_state.utc_now()
@@ -41,6 +42,9 @@ def meta_maintenance_due(config, *, margin_seconds=7 * 86400) -> bool:
     last = token_state.parse_time(config.get('_lastTokenSelfCheckAt'))
     if last and now - last < timedelta(hours=_hours('SAU_META_SELFCHECK_RETRY_HOURS', 1)):
         return False
+    if direct:
+        deadline = token_state.parse_time(config.get('accessTokenExpiresAt'))
+        return bool(deadline and deadline <= now + timedelta(seconds=margin_seconds))
     if not config.get('accessToken'):
         return True
     for key, mode in (('metaUserAccessTokenExpiresAt', 'metaTokenExpiryMode'),
@@ -139,6 +143,8 @@ def meta_credential_patch(config, platform, *, page, user_token, user_expiry, se
     if platform == 'instagram':
         ig = page['instagram_business_account']
         patch.update(igUserId=str(ig['id']), instagramUserName=str(ig.get('username') or ''))
+        if config.get('authMode') == 'instagram_login':
+            patch.update(authMode='facebook_login', credentialSource='facebook_login')
         avatar = ig.get('profile_picture_url')
     else:
         avatar = (page.get('picture') or {}).get('data', {}).get('url')
@@ -150,23 +156,29 @@ def meta_credential_patch(config, platform, *, page, user_token, user_expiry, se
 def _maintain_instagram_login(config, *, mode='auto', margin_seconds=7 * 86400,
                               read_only=False, session=None):
     token = str(config.get('accessToken') or '').strip()
-    if not token:
-        raise instagram_login_auth.InstagramLoginError(
-            'Instagram Login credential is missing; reconnect required')
-    now = token_state.utc_now()
-    if read_only:
-        return {'lastConnectionCheckAt': token_state.iso_now()}
+    wanted = str(config.get('igUserId') or '').strip()
+    if not token or not wanted:
+        raise token_state.CredentialError('Instagram Login credential or stable identity is missing; reconnect required',
+                                          code='missing_credential', terminal=True, kind='credential')
     deadline = token_state.parse_time(config.get('accessTokenExpiresAt'))
-    if deadline is not None and deadline <= now + timedelta(seconds=margin_seconds):
+    rotate = not read_only and deadline is not None and deadline <= token_state.utc_now() + timedelta(seconds=margin_seconds)
+    if rotate:
         refreshed = instagram_login_auth.refresh_long_lived(access_token=token, session=session)
         patch = instagram_login_auth.refresh_patch(config, refreshed)
-        patch['lastAutoRefreshAt' if mode == 'auto' else 'lastManualRefreshAt'] = token_state.iso_now()
+        token = patch['accessToken']
+    me = instagram_login_auth.fetch_me(access_token=token, session=session)
+    if str(me.get('user_id') or '') != wanted:
+        raise identity_error('Instagram Login returned a different identity; no credentials changed')
+    if rotate:
+        if mode != 'auto':
+            patch.pop('lastAutoRefreshAt', None)
+            patch['lastManualRefreshAt'] = token_state.iso_now()
         return patch
     return {'lastConnectionCheckAt': token_state.iso_now()}
 
 
 def maintain_meta(config, platform, *, mode='auto', margin_seconds=7 * 86400, read_only=False, session=None):
-    if str(config.get('authMode') or '') == 'instagram_login':
+    if platform == 'instagram' and config.get('authMode') == 'instagram_login':
         return _maintain_instagram_login(
             config, mode=mode, margin_seconds=margin_seconds,
             read_only=read_only, session=session)

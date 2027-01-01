@@ -12,6 +12,8 @@ import secrets
 from datetime import datetime, timedelta, timezone
 from typing import Any
 
+from myUtils import token_state
+
 try:
     import requests
 except ModuleNotFoundError:  # pragma: no cover - environment-specific
@@ -36,7 +38,7 @@ DEFAULT_SCOPES = (
 STATE_PREFIX = "ig_login:"
 
 
-class InstagramLoginError(RuntimeError):
+class InstagramLoginError(token_state.CredentialError):
     """Safe Instagram Login failure; never contains token material."""
 
 
@@ -57,7 +59,7 @@ def _required_env(name: str) -> str:
         value = str(os.environ.get(candidate, "") or "").strip()
         if value:
             return value
-    raise InstagramLoginError(f"Missing required environment variable: {name}")
+    raise InstagramLoginError(f"Missing required environment variable: {name}", kind="configuration")
 
 
 def default_redirect_uri() -> str:
@@ -133,9 +135,7 @@ def refresh_long_lived(*, access_token: str, session=None) -> dict[str, Any]:
         "grant_type": "ig_refresh_token",
         "access_token": access_token,
     }, timeout=120)
-    if response.status_code >= 400:
-        raise InstagramLoginError(f"Instagram token refresh failed (HTTP {response.status_code})")
-    data = _json(response)
+    data = token_state.response_payload(response, error_class=InstagramLoginError)
     if not str(data.get("access_token") or "").strip():
         raise InstagramLoginError("Instagram token refresh returned no access token")
     return data
@@ -147,9 +147,7 @@ def fetch_me(*, access_token: str, session=None) -> dict[str, Any]:
         "fields": "user_id,username,account_type,profile_picture_url,followers_count,media_count",
         "access_token": access_token,
     }, timeout=120)
-    if response.status_code >= 400:
-        raise InstagramLoginError(f"Instagram profile lookup failed (HTTP {response.status_code})")
-    data = _json(response)
+    data = token_state.response_payload(response, error_class=InstagramLoginError)
     user_id = str(data.get("user_id") or data.get("id") or "").strip()
     username = str(data.get("username") or "").strip()
     if not user_id or not username:
@@ -175,6 +173,14 @@ def credential_patch(config: dict[str, Any], token_payload: dict[str, Any], me: 
     access_token = str(token_payload.get("access_token") or "").strip()
     if not access_token:
         raise InstagramLoginError("Instagram returned no credential")
+    user_id, username = (str(me.get(key) or "").strip() for key in ("user_id", "username"))
+    if not user_id or not username:
+        raise InstagramLoginError("Instagram did not return a stable account identity")
+    same_source = config.get("authMode") == "instagram_login"
+    expected = str(config.get("igUserId") or "").strip()
+    if same_source and ((expected and user_id != expected) or (config.get("accessToken") and not expected)):
+        raise InstagramLoginError("Instagram authorization did not confirm the existing account identity",
+                                  code="identity_mismatch", terminal=True, kind="identity")
     expires_at, expiry_mode, expires_epoch = _expiry(token_payload.get("expires_in"))
     patch = {
         "accessToken": access_token,
@@ -182,13 +188,23 @@ def credential_patch(config: dict[str, Any], token_payload: dict[str, Any], me: 
         "accessTokenExpiresAt": expires_at,
         "accessTokenExpiryMode": expiry_mode,
         "accessTokenExpiresAtEpoch": expires_epoch,
-        "igUserId": str(me["user_id"]),
-        "instagramUserName": str(me["username"]),
+        "igUserId": user_id,
+        "instagramUserName": username,
         "authMode": "instagram_login",
         "credentialSource": "instagram_login",
         "scope": " ".join(str(scope) for scope in scopes),
-        "connectedAt": config.get("connectedAt") or datetime.now(timezone.utc).replace(microsecond=0).isoformat(),
+        "connectedAt": (config.get("connectedAt") if same_source else None) or token_state.iso_now(),
     }
+    if not same_source:
+        # A successful explicit switch replaces this row's credential set, not
+        # other account rows. Never pair the new token with old Page metadata.
+        for key in ("accessTokenEnv", "metaUserAccessToken", "metaUserAccessTokenEnv", "pageId",
+                    "facebookPageName", "metaUserAccessTokenExpiresAt", "metaTokenExpiryMode",
+                    "metaTokenExpiresAtEpoch", "metaUserDataAccessExpiresAt", "metaUserDataAccessExpiresAtEpoch",
+                    "dataAccessExpiresAt", "dataAccessExpiresAtEpoch", "lastAutoRefreshAt", "lastManualRefreshAt",
+                    "avatarUrl", "followersCount", "mediaCount", "instagramAccountType"):
+            if key in config:
+                patch[key] = None
     for source, target in (("account_type", "instagramAccountType"),
                            ("profile_picture_url", "avatarUrl"),
                            ("followers_count", "followersCount"),
@@ -212,7 +228,7 @@ def refresh_patch(config: dict[str, Any], token_payload: dict[str, Any]) -> dict
         "accessTokenExpiresAtEpoch": expires_epoch,
         "authMode": "instagram_login",
         "credentialSource": "instagram_login",
-        "lastAutoRefreshAt": datetime.now(timezone.utc).replace(microsecond=0).isoformat(),
+        "lastAutoRefreshAt": token_state.iso_now(),
     }
 
 

@@ -14,6 +14,9 @@ class FakeResponse:
     def json(self):
         return self._payload
 
+    def raise_for_status(self):
+        assert self.status_code < 400
+
 
 class FakeSession:
     def __init__(self):

@@ -1698,7 +1698,7 @@ def _run_account_connection_check(*, account_id: int, db_path: Path):
         account.platform == 'twitter' and profile_registry.effective_auth_type(config, account.auth_type, 'twitter') != 'cookie')
 
     try:
-        if account.platform in {'facebook', 'instagram'} and config.get('metaUserAccessToken'):
+        if account.platform in {'facebook', 'instagram'} and (config.get('metaUserAccessToken') or (account.platform == 'instagram' and config.get('authMode') == 'instagram_login')):
             config.update(token_maintenance.maintain_meta(config, account.platform, read_only=True))
             summary = f"{account.platform} native credentials checked"
         elif account.platform in {'facebook', 'instagram', 'threads'}:
@@ -2667,7 +2667,7 @@ def meta_oauth_callback():
             _record_bound_oauth_event(updated, action='oauth_callback', status='ok', db_path=db_path)
             return Response(_render_oauth_closer(
                 ok=True, message='Instagram authorization saved. You can close this window.',
-                data=result, msg_type='sau:instagram-login-oauth'), mimetype='text/html')
+                data=result), mimetype='text/html', headers={'Cache-Control': 'no-store'})
         short_payload = meta_auth.exchange_code_for_token(code=code, redirect_uri=request_state.redirect_uri)
         short_token = str(short_payload.get('access_token') or '').strip()
         if not short_token:

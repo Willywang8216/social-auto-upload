@@ -18,6 +18,7 @@ CREDENTIAL_KEYS = frozenset({
     "accessToken", "refreshToken", "metaUserAccessToken", "accessTokenEnv",
     "refreshTokenEnv", "metaUserAccessTokenEnv", "pageId", "igUserId",
     "threadUserId", "userId", "openId", "channelId",
+    "authMode",
     "twitterUserId", "twitterAuthType", "clientIdEnv",
     "clientSecretEnv", "consumerKeyEnv", "consumerSecretEnv",
     'patreonUserId', 'patreonAuthType', 'campaignId',
@@ -36,6 +37,7 @@ AUTH_METADATA_KEYS = frozenset({
     "metaUserDataAccessExpiresAtEpoch", "connectedAt", "scope", "tokenType",
     "lastAutoRefreshAt", "lastManualRefreshAt", "lastConnectionCheckAt",
     "facebookPageName", "instagramUserName", "threadsUserName", "twitterUserName",
+    "credentialSource", "instagramAccountType", "followersCount", "mediaCount",
     "displayName", "avatarUrl", "channelTitle", "expiresIn", "refreshExpiresIn",
     'twitterDisplayName', 'patreonUserName',
     "_lastTokenSelfCheckAt", "_nativeCredentialState", "_nativeCredentialCheckedAt",
@@ -200,7 +202,8 @@ def fingerprint(account) -> str:
         "id": account.id, "profile": account.profile_id, "platform": account.platform,
         "workspace": getattr(account, "workspace_id", None), "authType": account.auth_type,
         "revision": _count(config.get("_credentialRevision")),
-        "credentials": {key: config.get(key) for key in sorted(CREDENTIAL_KEYS)},
+        "credentials": {key: config.get(key) for key in sorted(CREDENTIAL_KEYS)
+                        if key != "authMode" or config.get("authMode")},
     }
     return hashlib.sha256(json.dumps(payload, sort_keys=True, separators=(",", ":"), default=str).encode()).hexdigest()
 
