@@ -2546,6 +2546,10 @@ def _start_bound_oauth(provider):
         }}), 200
     except LookupError:
         return jsonify({'code': 404, 'msg': 'Account not found', 'data': None}), 404
+    except instagram_login_auth.InstagramLoginError as exc:
+        safe = token_state.safe_error(exc)
+        app.logger.warning("Instagram Login start refused: %s", safe)
+        return jsonify({'code': 400, 'msg': f'Instagram Login is not configured: {safe}', 'data': None}), 400
     except (ValueError, TypeError) as exc:
         return jsonify({'code': 400, 'msg': str(exc), 'data': None}), 400
     except Exception as exc:
@@ -2689,9 +2693,13 @@ def meta_oauth_callback():
         _record_bound_oauth_event(updated, action='oauth_callback', status='ok', db_path=db_path)
         return Response(_render_oauth_closer(ok=True, message='Authorization saved. You can close this window.', data=result), mimetype='text/html')
     except Exception as exc:
+        instagram_login = instagram_login_auth.is_instagram_login_state(state_token)
+        client_id = os.environ.get("META_INSTAGRAM_APP_ID" if instagram_login else "META_APP_ID", "")
         app.logger.warning(
-            "Meta OAuth callback failed (%s): %s",
-            'instagram_login' if instagram_login_auth.is_instagram_login_state(state_token) else 'facebook_login',
+            "Meta OAuth callback failed (%s) client_id=%s account_id=%s: %s",
+            'instagram_login' if instagram_login else 'facebook_login',
+            client_id or '-',
+            getattr(account, 'id', None) or '-',
             token_state.safe_error(exc),
         )
         provider_error = str(request.args.get('error') or '').strip()

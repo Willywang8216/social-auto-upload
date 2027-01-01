@@ -213,6 +213,9 @@
             </div>
             <div class="acct-handle">{{ acct.connectionDetail || acct.platform }}</div>
             <div class="acct-tags">
+              <span v-if="acct.platformSlug === 'instagram' && acct.authMode" class="acct-tag">
+                {{ acct.authMode === 'instagram_login' ? 'Instagram Login' : 'Facebook Login' }}
+              </span>
               <span
                 v-if="acct.profileName && !isEditing(acct)"
                 class="acct-tag acct-tag-profile"

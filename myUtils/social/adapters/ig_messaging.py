@@ -12,7 +12,7 @@ from myUtils.social.base import SendRequest, SocialResult, Unsupported
 
 PLATFORM = "instagram"
 SUPPORTED_KINDS = ("dm",)
-_GRAPH = "https://graph.facebook.com/v21.0"
+_GRAPH = "https://graph.facebook.com/v25.0"
 
 
 def send(request: SendRequest, *, transport=None) -> SocialResult:
@@ -34,7 +34,8 @@ def send(request: SendRequest, *, transport=None) -> SocialResult:
         payload["tag"] = tag.upper()
     else:
         payload["messaging_type"] = "RESPONSE"
-    data = (transport or http.post_json)(f"{_GRAPH}/{ig_user_id}/messages", payload)
+    root = str(request.credentials.get("apiRoot") or _GRAPH).rstrip("/")
+    data = (transport or http.post_json)(f"{root}/{ig_user_id}/messages", payload)
     return SocialResult(
         ok=True,
         code="SENT",

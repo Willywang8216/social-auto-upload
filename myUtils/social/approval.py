@@ -45,9 +45,15 @@ def _credentials_for(platform: str, account: dict, *, messaging_tag: str | None 
             config = {}
     token = config.get("accessToken") or config.get("access_token") or config.get("pageAccessToken")
     credentials: dict[str, Any] = {"access_token": token}
-    for key in ("pageId", "igUserId", "instagramUserName"):
+    for key in ("pageId", "igUserId", "instagramUserName", "authMode"):
         if config.get(key):
             credentials[key] = config[key]
+    if platform == "instagram":
+        credentials["apiRoot"] = (
+            "https://graph.instagram.com/v25.0"
+            if str(config.get("authMode") or "").strip().lower() == "instagram_login"
+            else "https://graph.facebook.com/v25.0"
+        )
     for key in ("X_API_KEY", "X_API_KEY_SECRET", "X_ACCESS_TOKEN", "X_ACCESS_TOKEN_SECRET"):
         import os
 
