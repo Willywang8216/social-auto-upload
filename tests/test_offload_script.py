@@ -629,6 +629,10 @@ notify "$1" "$2"
                     ("new.mp4", 1, "videoFile/new.mp4", "new.mp4", backend_id),
                 )
                 conn.execute(
+                    "INSERT INTO file_records (filename,filesize,file_path) VALUES (?,?,?)",
+                    ("manifest.json", 1812, "generated/campaigns/campaign-3050/manifest.json"),
+                )
+                conn.execute(
                     "INSERT INTO publish_jobs (idempotency_key,platform,status,payload_json) VALUES (?,?,?,?)",
                     ("k", "tiktok", "succeeded", '{"artifacts":[{"source_file_record_id":%d}]}' % published_id),
                 )
@@ -664,6 +668,8 @@ notify "$1" "$2"
             self.assertIn(b"# route_plan", result.stdout)
             self.assertEqual((plan_dir / "videoFile.published").read_text().split(), ["pub.mp4"])
             self.assertEqual((plan_dir / "videoFile.inbox").read_text().split(), ["new.mp4"])
+            self.assertEqual((plan_dir / "generated.inbox").read_text().split(), [])
+            self.assertEqual((plan_dir / "generated.published").read_text().split(), [])
 
     def test_source_changed_during_registration_is_not_unlinked(self):
         with tempfile.TemporaryDirectory() as tmp:

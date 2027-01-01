@@ -361,6 +361,11 @@ db_path, plan_dir, src, excludes_path = sys.argv[1], Path(sys.argv[2]), Path(sys
 # Mid-write guard in seconds (10 minutes). See the age check below for why this
 # is applied here instead of rclone's --min-age.
 min_age_seconds = float(sys.argv[5]) if len(sys.argv) > 5 and sys.argv[5] else 0.0
+MEDIA_SUFFIXES = (
+    ".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".tif", ".tiff",
+    ".mp4", ".mov", ".m4v", ".avi", ".mkv", ".webm", ".wmv", ".flv",
+    ".mp3", ".m4a", ".wav", ".aac", ".ogg", ".flac",
+)
 conn = sqlite3.connect(db_path, timeout=15)
 conn.row_factory = sqlite3.Row
 conn.execute("PRAGMA busy_timeout=15000")
@@ -431,6 +436,8 @@ try:
         if split is None or split[0] != root:
             continue
         key = split[1]
+        if Path(key).suffix.lower() not in MEDIA_SUFFIXES:
+            continue
         if not safe_key(root, key) or key in excluded:
             continue
         # Mid-write guard, applied HERE rather than via rclone's --min-age.
@@ -661,6 +668,11 @@ register_local_generated() {
 import sqlite3, sys
 from pathlib import Path
 
+MEDIA_SUFFIXES = (
+    ".jpg", ".jpeg", ".png", ".webp", ".gif", ".bmp", ".tif", ".tiff",
+    ".mp4", ".mov", ".m4v", ".avi", ".mkv", ".webm", ".wmv", ".flv",
+    ".mp3", ".m4a", ".wav", ".aac", ".ogg", ".flac",
+)
 db_path, src = sys.argv[1], Path(sys.argv[2])
 root = src / "generated"
 if not root.is_dir():
@@ -669,7 +681,7 @@ conn = sqlite3.connect(db_path, timeout=15)
 try:
     conn.execute("PRAGMA busy_timeout=15000")
     for path in root.rglob("*"):
-        if not path.is_file():
+        if not path.is_file() or path.suffix.lower() not in MEDIA_SUFFIXES:
             continue
         rel = path.relative_to(src).as_posix()
         exists = conn.execute(
