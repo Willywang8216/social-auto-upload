@@ -9,6 +9,7 @@ import os
 from datetime import timedelta
 
 from myUtils import meta_auth, threads_auth, token_state
+from myUtils import instagram_login_auth
 
 
 def _hours(name, default):
@@ -146,7 +147,29 @@ def meta_credential_patch(config, platform, *, page, user_token, user_expiry, se
     return patch
 
 
+def _maintain_instagram_login(config, *, mode='auto', margin_seconds=7 * 86400,
+                              read_only=False, session=None):
+    token = str(config.get('accessToken') or '').strip()
+    if not token:
+        raise instagram_login_auth.InstagramLoginError(
+            'Instagram Login credential is missing; reconnect required')
+    now = token_state.utc_now()
+    if read_only:
+        return {'lastConnectionCheckAt': token_state.iso_now()}
+    deadline = token_state.parse_time(config.get('accessTokenExpiresAt'))
+    if deadline is not None and deadline <= now + timedelta(seconds=margin_seconds):
+        refreshed = instagram_login_auth.refresh_long_lived(access_token=token, session=session)
+        patch = instagram_login_auth.refresh_patch(config, refreshed)
+        patch['lastAutoRefreshAt' if mode == 'auto' else 'lastManualRefreshAt'] = token_state.iso_now()
+        return patch
+    return {'lastConnectionCheckAt': token_state.iso_now()}
+
+
 def maintain_meta(config, platform, *, mode='auto', margin_seconds=7 * 86400, read_only=False, session=None):
+    if str(config.get('authMode') or '') == 'instagram_login':
+        return _maintain_instagram_login(
+            config, mode=mode, margin_seconds=margin_seconds,
+            read_only=read_only, session=session)
     user_token = str(config.get('metaUserAccessToken') or '').strip()
     if not user_token:
         raise token_state.CredentialError('Meta user credential is missing; reconnect required',

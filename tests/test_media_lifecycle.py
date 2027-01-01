@@ -358,11 +358,12 @@ def test_upload_register_records_the_verified_size_and_derived_url(env, monkeypa
     assert response.get_json()["data"]["size"] == 2 * 1024 * 1024
     with sqlite3.connect(env.db) as conn:
         row = conn.execute(
-            "SELECT filename, filesize, storage_cdn_url FROM file_records"
+            "SELECT filename, filesize, storage_cdn_url, size_bytes FROM file_records"
         ).fetchone()
     assert row[0] == "clip.mp4"
     assert row[1] == 2.0
     assert row[2] == "https://derived.invalid/" + _KEY
+    assert row[3] == 2 * 1024 * 1024
     assert "attacker.invalid" not in (row[2] or "")
 
 

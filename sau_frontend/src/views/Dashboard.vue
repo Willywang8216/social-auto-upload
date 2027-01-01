@@ -117,7 +117,7 @@
         <el-table :data="recentMaterials" v-loading="loading" stripe>
           <el-table-column prop="filename" label="Filename" min-width="280" />
           <el-table-column prop="filesize" label="Size" width="100">
-            <template #default="{ row }">{{ row.filesize }} MB</template>
+            <template #default="scope">{{ materialSizeLabel(scope?.row) }}</template>
           </el-table-column>
           <el-table-column prop="upload_time" label="Uploaded" width="200" />
           <el-table-column label="Type" width="100">
@@ -168,6 +168,7 @@ import { useAppStore } from '@/stores/app'
 import { useProfilesStore } from '@/stores/profiles'
 import SystemHealthCard from '@/components/SystemHealthCard.vue'
 import { SUPPORTED_PLATFORM_TAGS } from '@/utils/platforms'
+import { materialSizeLabel } from '@/utils/format-bytes'
 import { buildAccountQueueNavigationQuery } from '@/utils/accountQueueRouting'
 
 const router = useRouter()

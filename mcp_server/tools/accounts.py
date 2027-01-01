@@ -145,6 +145,8 @@ def register(mcp: FastMCP) -> None:
         db_path: str | None = None,
     ) -> dict[str, Any]:
         try:
+            from myUtils import secret_redaction
+            patch = secret_redaction.strip_redaction_sentinels(config) if config is not None else None
             updated = profile_registry.update_account(
                 int(account_id),
                 profile_id=profile_id,
@@ -152,7 +154,7 @@ def register(mcp: FastMCP) -> None:
                 nickname=nickname,
                 account_group=account_group,
                 auth_type=auth_type,
-                config=config,
+                config_patch=patch,
                 enabled=enabled,
                 status=status,
                 db_path=resolve_db_path(db_path),
@@ -167,7 +169,9 @@ def register(mcp: FastMCP) -> None:
     )
     def accounts_delete(account_id: int, db_path: str | None = None) -> dict[str, Any]:
         try:
-            profile_registry.delete_account(int(account_id), db_path=resolve_db_path(db_path))
+            resolved = resolve_db_path(db_path)
+            profile_registry.get_account(int(account_id), db_path=resolved)
+            profile_registry.delete_account(int(account_id), db_path=resolved)
             return {"deleted": True, "id": int(account_id)}
         except Exception as exc:  # noqa: BLE001
             return error_payload(exc)

@@ -5,14 +5,15 @@ from myUtils import delivery, generic_delivery
 
 
 def create_container(http, *, platform: str, user_id: str, access_token: str,
-                     payload: dict, data: dict, operation: str = "container") -> str:
+                     payload: dict, data: dict, operation: str = "container",
+                     root: str | None = None) -> str:
     from myUtils import prepared_publishers as publishers
 
     operations = generic_delivery.Operations(payload, platform, allow_receipt=True)
     prior = operations.get(operation)
     if prior:
         return prior["id"]
-    root = publishers.FACEBOOK_GRAPH_ROOT if platform == "instagram" else publishers.THREADS_GRAPH_ROOT
+    root = root or (publishers.FACEBOOK_GRAPH_ROOT if platform == "instagram" else publishers.THREADS_GRAPH_ROOT)
     endpoint = "media" if platform == "instagram" else "threads"
     response = operations.request(operation, lambda: http.post(
         f"{root}/{user_id}/{endpoint}", data={**data, "access_token": access_token}, timeout=120))
@@ -24,7 +25,7 @@ def create_container(http, *, platform: str, user_id: str, access_token: str,
 
 def finish_container(http, *, platform: str, user_id: str, access_token: str,
                      payload: dict, container_id: str, ready: bool = False,
-                     finalize: bool = True) -> dict:
+                     finalize: bool = True, root: str | None = None) -> dict:
     from myUtils import prepared_publishers as publishers
 
     prior = delivery.receipt_for(payload, platform)
@@ -45,7 +46,7 @@ def finish_container(http, *, platform: str, user_id: str, access_token: str,
         return complete(prior.get("media_id"))
     try:
         status = "FINISHED" if ready and (new_container or prior.get("stage") == "container") else publishers._wait_for_container_status(
-            http, container_id, access_token, platform=platform, timeout=300)
+            http, container_id, access_token, platform=platform, timeout=300, root=root)
     except delivery.LeaseLost:
         raise
     except publishers.PreparedPublishError as exc:
@@ -61,7 +62,7 @@ def finish_container(http, *, platform: str, user_id: str, access_token: str,
         # FINISHED is not evidence that the previous media_publish was rejected.
         delivery.pending_or_unknown(payload, f"{platform} publish response was lost; awaiting reconciliation")
     delivery.accepted(payload, provider=platform, receipt_id=container_id, stage="publishing")
-    root = publishers.FACEBOOK_GRAPH_ROOT if platform == "instagram" else publishers.THREADS_GRAPH_ROOT
+    root = root or (publishers.FACEBOOK_GRAPH_ROOT if platform == "instagram" else publishers.THREADS_GRAPH_ROOT)
     endpoint = "media_publish" if platform == "instagram" else "threads_publish"
     try:
         response = http.post(f"{root}/{user_id}/{endpoint}",

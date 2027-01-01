@@ -29,6 +29,17 @@ def register(mcp: FastMCP) -> None:
     )
     def upload_register(file_path: str, db_path: str | None = None) -> dict[str, Any]:
         resolved_db = resolve_db_path(db_path)
+        from utils.conf_defaults import BASE_DIR
+
+        base = (Path(BASE_DIR) / "videoFile").resolve()
+        try:
+            absolute = (base / file_path).resolve()
+            absolute.relative_to(base)
+        except (OSError, ValueError):
+            return error_payload(ValueError(f"file_path escapes videoFile root: {file_path!r}"))
+        if not absolute.is_file():
+            return error_payload(ValueError(f"file does not exist under videoFile: {file_path!r}"))
+
         from sau_backend import _ensure_file_record_for_path  # local import: shared helper
 
         try:
@@ -36,26 +47,8 @@ def register(mcp: FastMCP) -> None:
         except Exception as exc:  # noqa: BLE001
             return error_payload(exc)
 
-        # Re-check the resolved path so the caller knows the file actually
-        # exists on disk; the helper silently records a row for missing
-        # files (size=None) which is the wrong surface for an agent.
-        try:
-            from utils.conf_defaults import BASE_DIR
-
-            base = (Path(BASE_DIR) / "videoFile").resolve()
-            absolute = (base / file_path).resolve()
-            try:
-                absolute.relative_to(base)
-            except ValueError:
-                return error_payload(
-                    ValueError(f"file_path escapes videoFile root: {file_path!r}")
-                )
-            exists = absolute.exists()
-        except Exception:  # noqa: BLE001
-            exists = None
-
         return {
             "fileRecordId": int(record_id),
             "filePath": file_path,
-            "exists": exists,
+            "exists": True,
         }

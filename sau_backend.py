@@ -66,6 +66,7 @@ from myUtils import analytics_store
 from myUtils import analytics_sync
 from myUtils import analytics_advisor
 from myUtils import meta_auth
+from myUtils import instagram_login_auth
 from myUtils import meta_review
 from myUtils import token_state, token_maintenance, oauth_state
 from myUtils import youtube_auth
@@ -77,6 +78,7 @@ from myUtils import x_review
 from myUtils import tiktok_auth
 from myUtils import tiktok_review
 from myUtils import do_spaces
+from myUtils import media_size
 from myUtils import patreon_auth
 from myUtils import watermark_service
 from myUtils import media_asset_service
@@ -736,9 +738,11 @@ def upload_save():
         custom_filename = request.form.get('filename', None)
         if custom_filename:
             safe_custom = secure_filename(custom_filename) or "file"
-            # Preserve original extension
+            # Preserve one extension. A custom filename that already carries the
+            # original suffix used to become ``name.png.png`` and lost its
+            # content-rating suffix.
             orig_ext = Path(file.filename).suffix
-            filename = f"{safe_custom}{orig_ext}"
+            filename = safe_custom if orig_ext and safe_custom.lower().endswith(orig_ext.lower()) else f"{safe_custom}{orig_ext}"
         else:
             filename = secure_filename(file.filename) or "file"
 
@@ -750,13 +754,14 @@ def upload_save():
         # 保存文件
         file.save(filepath)
 
+        byte_facts = media_size.byte_facts(int(filepath.stat().st_size))
         db_path = _current_db_path()
         with _db_connection(db_path) as conn:
             cursor = conn.cursor()
             cursor.execute('''
-                                INSERT INTO file_records (filename, filesize, file_path)
-            VALUES (?, ?, ?)
-                                ''', (filename, round(float(os.path.getsize(filepath)) / (1024 * 1024),2), final_filename))
+                                INSERT INTO file_records (filename, filesize, file_path, size_bytes)
+            VALUES (?, ?, ?, ?)
+                                ''', (filename, byte_facts["filesize"], final_filename, byte_facts["size_bytes"]))
             file_record_id = cursor.lastrowid
             conn.commit()
             print("✅ 上传文件已记录")
@@ -1154,6 +1159,8 @@ def login():
             profile = profile_registry.get_profile(account.profile_id, db_path=db_path)
             cookie_path = str(profile_registry.resolve_cookie_path(account.platform, profile.slug, account.account_name))
             profile_registry.update_account(account.id, cookie_path=cookie_path, db_path=db_path)
+        if not _cookie_path_is_allowed(Path(cookie_path)):
+            return jsonify({"code": 400, "msg": "Cookie path is outside the allowed cookie store", "data": None}), 400
 
         queue_id = f"cookie:{account.platform}:{account.id}"
         status_queue = Queue()
@@ -2393,15 +2400,15 @@ def _ensure_file_record_for_path(file_path: str, *, db_path: Path) -> int:
 
         absolute_path = _resolve_video_file_path_safely(file_path)
         filename = Path(file_path).name
-        filesize = None
-        if absolute_path and absolute_path.exists():
-            filesize = round(float(absolute_path.stat().st_size) / (1024 * 1024), 2)
+        byte_facts = {"filesize": None, "size_bytes": None}
+        if absolute_path and absolute_path.is_file():
+            byte_facts = media_size.byte_facts(int(absolute_path.stat().st_size))
         cursor = conn.execute(
             """
-            INSERT INTO file_records (filename, filesize, file_path)
-            VALUES (?, ?, ?)
+            INSERT INTO file_records (filename, filesize, file_path, size_bytes)
+            VALUES (?, ?, ?, ?)
             """,
-            (filename, filesize, file_path),
+            (filename, byte_facts["filesize"], file_path, byte_facts["size_bytes"]),
         )
         conn.commit()
         return int(cursor.lastrowid)
@@ -2420,6 +2427,7 @@ def _load_media_group_files(media_group_id: int, *, db_path: Path) -> list[dict]
                 fr.filename,
                 fr.file_path,
                 fr.filesize,
+                fr.size_bytes,
                 fr.storage_key,
                 fr.storage_backend_id,
                 fr.storage_cdn_url
@@ -2496,6 +2504,7 @@ def _start_bound_oauth(provider):
     db_path = _current_db_path()
     try:
         data = _read_json_body()
+        auth_mode = str(data.get('authMode') or data.get('flow') or '').strip().lower()
         if data.get('accountId') in (None, ''):
             raise ValueError('Save and select the exact account before connecting OAuth')
         account = profile_registry.get_account(int(data['accountId']), workspace_id=_workspace_scope(), db_path=db_path)
@@ -2512,6 +2521,19 @@ def _start_bound_oauth(provider):
         if not isinstance(scopes, list) or not scopes:
             scopes = list(meta_auth.default_scopes_for_platform(account.platform) if provider == 'meta' else threads_auth.DEFAULT_SCOPES)
         scopes = [str(scope) for scope in scopes]
+        if provider == 'meta' and account.platform == 'instagram' and auth_mode in {'instagram_login', 'instagram'}:
+            scopes = list(instagram_login_auth.DEFAULT_SCOPES)
+            state_token = instagram_login_auth.build_state(account.id)
+            authorize_url = instagram_login_auth.build_authorize_url(
+                state=state_token, redirect_uri=redirect_uri, scopes=tuple(scopes))
+            oauth_state.create(provider, account, state_token=state_token, redirect_uri=redirect_uri,
+                               scopes=scopes, principal_id=_oauth_principal_id(), db_path=db_path)
+            _record_bound_oauth_event(account, action='oauth_start', status='ok', db_path=db_path)
+            callback = urlsplit(redirect_uri)
+            return jsonify({'code': 200, 'msg': 'ok', 'data': {
+                'authorizeUrl': authorize_url, 'state': state_token, 'authMode': 'instagram_login',
+                'callbackOrigin': f'{callback.scheme}://{callback.netloc}',
+            }}), 200
         state_token = auth.build_state_token()
         authorize_url = auth.build_authorize_url_from_env(state=state_token, redirect_uri=redirect_uri, scopes=tuple(scopes))
         oauth_state.create(provider, account, state_token=state_token, redirect_uri=redirect_uri,
@@ -2628,6 +2650,20 @@ def meta_oauth_callback():
         code = str(request.args.get('code') or '')
         if not code:
             raise oauth_state.OAuthStateError('Meta callback did not include an authorization code')
+        if instagram_login_auth.is_instagram_login_state(state_token):
+            short_payload = instagram_login_auth.exchange_code(
+                code=code, redirect_uri=request_state.redirect_uri)
+            short_token = str(short_payload.get('access_token') or '').strip()
+            long_payload = instagram_login_auth.exchange_long_lived(access_token=short_token)
+            access_token = str(long_payload.get('access_token') or '').strip()
+            me = instagram_login_auth.fetch_me(access_token=access_token)
+            patch = instagram_login_auth.credential_patch(
+                account.config or {}, long_payload, me, request_state.scopes)
+            updated, result = oauth_state.finish('meta', state_token, patch, db_path=db_path)
+            _record_bound_oauth_event(updated, action='oauth_callback', status='ok', db_path=db_path)
+            return Response(_render_oauth_closer(
+                ok=True, message='Instagram authorization saved. You can close this window.',
+                data=result, msg_type='sau:instagram-login-oauth'), mimetype='text/html')
         short_payload = meta_auth.exchange_code_for_token(code=code, redirect_uri=request_state.redirect_uri)
         short_token = str(short_payload.get('access_token') or '').strip()
         if not short_token:
@@ -2653,6 +2689,19 @@ def meta_oauth_callback():
         _record_bound_oauth_event(updated, action='oauth_callback', status='ok', db_path=db_path)
         return Response(_render_oauth_closer(ok=True, message='Authorization saved. You can close this window.', data=result), mimetype='text/html')
     except Exception as exc:
+        app.logger.warning(
+            "Meta OAuth callback failed (%s): %s",
+            'instagram_login' if instagram_login_auth.is_instagram_login_state(state_token) else 'facebook_login',
+            token_state.safe_error(exc),
+        )
+        provider_error = str(request.args.get('error') or '').strip()
+        if provider_error:
+            app.logger.warning(
+                "Meta OAuth provider error=%s reason=%s description=%s",
+                provider_error,
+                str(request.args.get('error_reason') or '').strip()[:120],
+                token_state.safe_error(request.args.get('error_description') or '')[:240],
+            )
         if account is not None:  # only this callback's claimed state may fail
             oauth_state.fail('meta', state_token, exc, db_path=db_path)
             _record_bound_oauth_event(account, action='oauth_callback', status='error', error=exc, db_path=db_path)
@@ -4487,6 +4536,7 @@ def _load_media_group_files_for_groups(media_group_ids, *, db_path: Path) -> dic
                     fr.filename,
                     fr.file_path,
                     fr.filesize,
+                    fr.size_bytes,
                     fr.storage_key,
                     fr.storage_backend_id,
                     fr.storage_cdn_url
@@ -4771,6 +4821,7 @@ def _entity_media_item(row: dict, *, cache: "_EntityLoadCache") -> dict:
         "sortOrder": row.get("sort_order"),
         "filename": filename,
         "filesize": row.get("filesize"),
+        "size_bytes": row.get("size_bytes"),
         "mediaType": _media_type_for_name(filename),
     }
     preview = _media_preview_url(file_path)
@@ -5050,7 +5101,7 @@ def _file_records_for_refs(refs: list[str], *, db_path: Path) -> dict[str, dict]
                     continue
                 row = conn.execute(
                     """
-                    SELECT id, filename, file_path, filesize,
+                    SELECT id, filename, file_path, filesize, size_bytes,
                            storage_key, storage_backend_id, storage_cdn_url
                     FROM file_records
                     WHERE file_path = ? OR filename = ?
@@ -5095,6 +5146,7 @@ def _build_legacy_entity(
                 "filename": row.get("filename"),
                 "file_path": row.get("file_path"),
                 "filesize": row.get("filesize"),
+                "size_bytes": row.get("size_bytes"),
                 "storage_key": row.get("storage_key"),
                 "storage_backend_id": row.get("storage_backend_id"),
                 "storage_cdn_url": row.get("storage_cdn_url"),

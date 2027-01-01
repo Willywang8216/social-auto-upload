@@ -4,7 +4,7 @@ import { flush, mount, textContent } from '@/components/__tests__/test-renderer'
 
 // The in-memory renderer exercises the real SFC; native DOM v-model listeners
 // are irrelevant to these setup/action tests (values are assigned explicitly).
-vi.mock('vue', async (original) => ({ ...(await original()), vModelText: {}, vModelSelect: {} }))
+vi.mock('vue', async (original) => ({ ...(await original()), vModelText: {}, vModelSelect: {}, vModelRadio: {} }))
 const api = vi.hoisted(() => ({ accounts: vi.fn(), profiles: vi.fn(), create: vi.fn(),
   status: vi.fn(), verify: vi.fn(), meta: vi.fn(), threads: vi.fn(), other: vi.fn(), select: vi.fn() }))
 vi.mock('@/api/oauth', () => ({ oauthApi: { getStatus: api.status } }))

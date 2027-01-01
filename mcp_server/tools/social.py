@@ -85,6 +85,12 @@ def register(mcp: FastMCP) -> None:
     ) -> dict[str, Any]:
         from myUtils.social.capabilities import capability_for
 
+        body = str(body or "").strip()
+        kind = str(kind or "").strip()
+        if kind not in {"reply", "dm"}:
+            return {"ok": False, "error": "kind must be 'reply' or 'dm'"}
+        if not body:
+            return {"ok": False, "error": "body is required"}
         conn = _connect()
         try:
             thread = store.get_thread(conn, int(thread_id))
@@ -105,6 +111,11 @@ def register(mcp: FastMCP) -> None:
                 idempotency_key=key,
             )
             return {"ok": True, "draft": draft}
+        except Exception as exc:  # noqa: BLE001
+            from myUtils.social.base import SocialError
+            if isinstance(exc, SocialError):
+                return {"ok": False, **exc.to_dict()}
+            return {"ok": False, "error": str(exc)[:300]}
         finally:
             conn.close()
 
@@ -139,7 +150,7 @@ def register(mcp: FastMCP) -> None:
                 return {"ok": False, "error": f"unknown draft {draft_id}"}
             if draft["kind"] != kind:
                 return {"ok": False, "error": f"draft {draft_id} is a {draft['kind']}, not a {kind}"}
-            return approval.send(conn, int(draft_id), approved_by=approved_by)
+            return approval.send(conn, int(draft_id), approved_by=approved_by, expected_kind=kind)
         except SocialError as exc:
             return {"ok": False, **exc.to_dict()}
         finally:

@@ -15,7 +15,7 @@ from pathlib import Path
 
 from flask import Blueprint, jsonify, request
 
-from myUtils import media_asset_service, watermark_service
+from myUtils import media_asset_service, media_size, watermark_service
 from myUtils import media_groups as media_group_store
 from myUtils.sqlite_utils import connect as _db_connection
 from utils.conf_defaults import BASE_DIR
@@ -106,7 +106,8 @@ def upload_file_to_spaces():
             from myUtils import do_spaces
             content_type = f.content_type or 'application/octet-stream'
             public_url = do_spaces.upload_file(tmp_path, key, content_type)
-            filesize_mb = round(_os.path.getsize(tmp_path) / (1024 * 1024), 2)
+            size_bytes = int(_os.path.getsize(tmp_path))
+            byte_facts = media_size.byte_facts(size_bytes)
 
             # The bytes are in storage; the library row must land too, or the
             # file is invisible to the product while the caller believes the
@@ -115,8 +116,8 @@ def upload_file_to_spaces():
             db_path = _ensure_legacy_db_ready()
             with _db_connection(db_path) as conn:
                 conn.execute(
-                    "INSERT INTO file_records (filename, filesize, file_path, storage_key, storage_cdn_url) VALUES (?, ?, ?, ?, ?)",
-                    (safe_name, filesize_mb, key, key, public_url),
+                    "INSERT INTO file_records (filename, filesize, file_path, size_bytes, storage_key, storage_cdn_url) VALUES (?, ?, ?, ?, ?, ?)",
+                    (safe_name, byte_facts["filesize"], key, byte_facts["size_bytes"], key, public_url),
                 )
                 conn.commit()
 
@@ -158,11 +159,11 @@ def upload_register():
         safe_name = _safe_upload_filename(filename)
         db_path = _ensure_legacy_db_ready()
         size_bytes, verified_url = _verified_stored_object(key, db_path=db_path)
-        filesize_mb = round(size_bytes / (1024 * 1024), 2)
+        byte_facts = media_size.byte_facts(size_bytes)
         with _db_connection(db_path) as conn:
             conn.execute(
-                "INSERT INTO file_records (filename, filesize, file_path, storage_key, storage_cdn_url) VALUES (?, ?, ?, ?, ?)",
-                (safe_name, filesize_mb, key, key, verified_url),
+                "INSERT INTO file_records (filename, filesize, file_path, size_bytes, storage_key, storage_cdn_url) VALUES (?, ?, ?, ?, ?, ?)",
+                (safe_name, byte_facts["filesize"], key, byte_facts["size_bytes"], key, verified_url),
             )
             conn.commit()
         return jsonify({"code": 200, "msg": "ok", "data": {"size": size_bytes}}), 200
@@ -279,11 +280,11 @@ def multipart_upload_complete():
         filename = key.split('_', 1)[1] if '_' in key else key.split('/')[-1]
         db_path = _ensure_legacy_db_ready()
         size_bytes, public_url = _verified_stored_object(key, db_path=db_path)
-        filesize_mb = round(size_bytes / (1024 * 1024), 2)
+        byte_facts = media_size.byte_facts(size_bytes)
         with _db_connection(db_path) as conn:
             conn.execute(
-                "INSERT INTO file_records (filename, filesize, file_path, storage_key, storage_cdn_url) VALUES (?, ?, ?, ?, ?)",
-                (filename, filesize_mb, key, key, public_url),
+                "INSERT INTO file_records (filename, filesize, file_path, size_bytes, storage_key, storage_cdn_url) VALUES (?, ?, ?, ?, ?, ?)",
+                (filename, byte_facts["filesize"], key, byte_facts["size_bytes"], key, public_url),
             )
             conn.commit()
 

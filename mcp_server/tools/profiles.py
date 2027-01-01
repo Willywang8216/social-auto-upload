@@ -130,7 +130,9 @@ def register(mcp: FastMCP) -> None:
     )
     def profiles_delete(profile_id: int, db_path: str | None = None) -> dict[str, Any]:
         try:
-            profile_registry.delete_profile(int(profile_id), db_path=resolve_db_path(db_path))
+            resolved = resolve_db_path(db_path)
+            profile_registry.get_profile(int(profile_id), db_path=resolved)
+            profile_registry.delete_profile(int(profile_id), db_path=resolved)
             return {"deleted": True, "id": int(profile_id)}
         except Exception as exc:  # noqa: BLE001
             return error_payload(exc)

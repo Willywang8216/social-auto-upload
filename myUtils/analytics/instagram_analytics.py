@@ -12,6 +12,7 @@ from typing import Any
 import requests
 
 from myUtils.analytics.base import compute_engagement_rate
+from myUtils import instagram_login_auth
 
 logger = logging.getLogger(__name__)
 
@@ -31,10 +32,12 @@ def list_ig_media(
     access_token: str,
     session: requests.Session,
     max_results: int = 100,
+    *,
+    root: str = META_GRAPH_ROOT,
 ) -> list[dict]:
     """Return a list of raw media objects for the given Instagram business account."""
     media = []
-    url = f"{META_GRAPH_ROOT}/{ig_user_id}/media"
+    url = f"{root}/{ig_user_id}/media"
     params = {
         "fields": "id,caption,media_type,media_url,thumbnail_url,timestamp,like_count,comments_count",
         "access_token": access_token,
@@ -86,7 +89,8 @@ def sync_instagram_account(
 
 
     access_token = _get_access_token(config)
-    raw_media = list_ig_media(ig_user_id, access_token, session, max_results=max_videos)
+    raw_media = list_ig_media(ig_user_id, access_token, session, max_results=max_videos,
+                              root=instagram_login_auth.api_root(config))
 
     if not raw_media:
         logger.info("Instagram user %s has no media", ig_user_id)

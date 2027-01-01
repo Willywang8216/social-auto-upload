@@ -286,22 +286,38 @@ class TemplateToolTests(_McpTestCase):
 
 
 class FilesToolTests(_McpTestCase):
+    def setUp(self) -> None:
+        super().setUp()
+        self._video_root = Path(self._tmp.name) / "videoFile"
+        self._video_root.mkdir()
+        base_patch = patch("utils.conf_defaults.BASE_DIR", self._tmp.name)
+        base_patch.start()
+        self.addCleanup(base_patch.stop)
+        prep_patch = patch("myUtils.campaign_media_prep.BASE_DIR", self._tmp.name)
+        prep_patch.start()
+        self.addCleanup(prep_patch.stop)
+
     def test_upload_register_rejects_directory_traversal(self) -> None:
         out = self._call(tool="upload_register", file_path="../escape.txt", db_path=str(self.db_path))
         self.assertEqual(out["error"], "invalid_input")
         self.assertIn("escapes", out["message"])
 
-    def test_upload_register_records_missing_file(self) -> None:
-        # The helper silently inserts a row for files that don't exist yet
-        # (filesize=None) — the MCP tool surfaces that as `exists=False`.
+    def test_upload_register_rejects_missing_file(self) -> None:
+        # Registration must never create a file_records row for a file that is
+        # not on disk: that row later fails byte verification at publish time.
         out = self._call(
             tool="upload_register", file_path="not-on-disk.mp4", db_path=str(self.db_path)
         )
-        self.assertEqual(out["fileRecordId"], 1)
-        self.assertEqual(out["filePath"], "not-on-disk.mp4")
-        self.assertFalse(out["exists"])
+        self.assertEqual(out["error"], "invalid_input")
+        self.assertIn("does not exist", out["message"])
+        conn = sqlite3.connect(self.db_path)
+        try:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM file_records").fetchone()[0], 0)
+        finally:
+            conn.close()
 
     def test_upload_register_is_idempotent(self) -> None:
+        (self._video_root / "x.mp4").write_bytes(b"x")
         first = self._call(tool="upload_register", file_path="x.mp4", db_path=str(self.db_path))
         second = self._call(tool="upload_register", file_path="x.mp4", db_path=str(self.db_path))
         self.assertEqual(first["fileRecordId"], second["fileRecordId"])

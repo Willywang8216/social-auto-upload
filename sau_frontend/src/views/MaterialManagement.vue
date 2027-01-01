@@ -38,7 +38,7 @@
           <el-table-column prop="filename" label="檔案名稱" width="300" />
           <el-table-column prop="filesize" label="檔案大小" width="120">
             <template #default="scope">
-              {{ scope.row.filesize }} MB
+              {{ materialSizeLabel(scope?.row) }}
             </template>
           </el-table-column>
           <el-table-column prop="upload_time" label="上傳時間" width="180" />
@@ -140,7 +140,7 @@
         </div>
         <div v-else class="file-info">
           <p>檔案名稱：{{ currentMaterial.filename }}</p>
-          <p>檔案大小：{{ currentMaterial.filesize }} MB</p>
+          <p>檔案大小：{{ materialSizeLabel(currentMaterial) }}</p>
           <p>上傳時間：{{ currentMaterial.upload_time }}</p>
           <el-button type="primary" @click="downloadFile(currentMaterial)">下載檔案</el-button>
         </div>
@@ -155,6 +155,7 @@ import { Refresh, Upload } from '@element-plus/icons-vue'
 import { ElMessage, ElMessageBox } from 'element-plus'
 import { materialApi } from '@/api/material'
 import { useAppStore } from '@/stores/app'
+import { materialSizeLabel } from '@/utils/format-bytes'
 
 // 获取应用状态管理
 const appStore = useAppStore()

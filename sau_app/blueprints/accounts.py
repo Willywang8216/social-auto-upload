@@ -636,6 +636,7 @@ def api_accounts():
             "profileSlug": getattr(a, "profile_slug", "") or "",
             "profile": getattr(a, "profile_name", "") or "",
             "authType": getattr(a, "auth_type", "") or "cookie",
+            "authMode": config.get("authMode") or ("facebook_login" if platform == "instagram" and is_oauth else ""),
             "posts": 0,
             "cookieStatus": cookie_status,
             "expiresAt": expires_human,
@@ -737,8 +738,9 @@ def accounts_import_cookies():
 
         # Find or create the account in the database
         existing = None
+        workspace = _workspace_scope()
         try:
-            all_accounts = profile_registry.list_accounts(db_path=db_path)
+            all_accounts = profile_registry.list_accounts(workspace_id=workspace, db_path=db_path)
             for a in all_accounts:
                 if a.platform == platform and a.account_name == account:
                     existing = a
@@ -746,9 +748,10 @@ def accounts_import_cookies():
         except Exception:
             pass
 
-        # Resolve the target profile id: explicit id wins, otherwise match by
-        # name/slug, otherwise fall back to the first profile.
-        profiles = profile_registry.list_profiles(db_path=db_path)
+        # Resolve the target profile strictly inside this workspace. An
+        # unknown profile is a client error, never a silent fallback to
+        # profiles[0] or a hard-coded id.
+        profiles = profile_registry.list_profiles(workspace_id=workspace, db_path=db_path)
         target_profile_id = None
         if isinstance(profile_id_input, int):
             target_profile_id = profile_id_input
@@ -757,10 +760,8 @@ def accounts_import_cookies():
                 if p.name == profile_name or p.slug == profile_name:
                     target_profile_id = p.id
                     break
-        if target_profile_id is None and profiles:
-            target_profile_id = profiles[0].id
-        if target_profile_id is None:
-            target_profile_id = 1
+        if target_profile_id is None or not any(p.id == target_profile_id for p in profiles):
+            return jsonify({"code": 400, "msg": "A valid profile in this workspace is required", "data": None}), 400
 
         if existing is None:
             try:

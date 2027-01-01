@@ -15,7 +15,7 @@ from dataclasses import asdict, dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
-from myUtils import campaign_media_prep, content_rating
+from myUtils import campaign_media_prep, content_rating, media_size
 from myUtils import campaigns as campaign_store
 from myUtils import media_groups as media_group_store
 from myUtils import profiles as profile_registry
@@ -197,6 +197,7 @@ class _FileSpec:
     path: str
     registered_id: int | None
     filesize: float | None = None
+    size_bytes: int | None = None
 
 
 def _has_restore_mapping(conn, file_id: int) -> bool:
@@ -241,7 +242,8 @@ def _inspect_file(conn, path: str, workspace_id: str | None) -> _FileSpec:
             size = resolved.stat().st_size
             if size <= 0:
                 raise ValueError(f"Media file is empty: {path!r}")
-            return _FileSpec(path, existing, round(float(size) / (1024 * 1024), 2))
+            facts = media_size.byte_facts(int(size))
+            return _FileSpec(path, existing, facts["filesize"], facts["size_bytes"])
         if resolved.exists():
             raise ValueError(f"Media path is not a file: {path!r}")
     except OSError as exc:
@@ -260,9 +262,9 @@ def _insert_file(conn, spec: _FileSpec, workspace_id: str | None) -> int:
     if spec.registered_id is not None:
         raise ValueError(f"Registered media changed during submission: {spec.path!r}")
     cursor = conn.execute(
-        "INSERT INTO file_records (filename, filesize, file_path, workspace_id) "
-        "VALUES (?, ?, ?, ?)",
-        (Path(spec.path).name, spec.filesize, spec.path, workspace_id),
+        "INSERT INTO file_records (filename, filesize, file_path, workspace_id, size_bytes) "
+        "VALUES (?, ?, ?, ?, ?)",
+        (Path(spec.path).name, spec.filesize, spec.path, workspace_id, spec.size_bytes),
     )
     return int(cursor.lastrowid)
 

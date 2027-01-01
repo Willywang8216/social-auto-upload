@@ -19,7 +19,7 @@ from types import SimpleNamespace
 from typing import Callable
 
 from myUtils import account_identity, campaigns, content_rules, destination_pacing, jobs
-from myUtils import media_compliance, media_groups, media_integrity, platform_capabilities
+from myUtils import media_compliance, media_groups, media_integrity, media_size, platform_capabilities
 from myUtils import publish_admission, publish_media_guard, publish_readiness
 
 MAX_CALENDAR_RECHECKS = 3
@@ -177,12 +177,10 @@ def _source_evidence(db_path, campaign, media_files, post_groups, platform):
         path = registered_path if registered_path.is_absolute() else _resolve_video_file_path_safely(row["file_path"])
         if path is None:
             raise PublicationGroupConflict("Exact registered source path is unavailable; preparation is required")
-        expected = {key: row[key] for key in ("sha256", "size_bytes") if row[key] is not None}
-        if row["filesize"] is not None and row["filesize"] > 0:
-            # The legacy SQL column is REAL, but represents an integral byte count.
-            if not float(row["filesize"]).is_integer() or row["filesize"] >= 2**63:
-                raise PublicationGroupConflict("Selected source has an invalid registered byte count")
-            expected["filesize"] = int(row["filesize"])
+        expected = {key: row[key] for key in ("sha256",) if row[key] is not None}
+        size_bytes = media_size.expected_size_bytes(row, path)
+        if size_bytes is not None:
+            expected["size_bytes"] = size_bytes
         # Measure legacy source facts locally; never invent/persist a registry SHA.
         facts = media_integrity.verify_artifact(path, expected)
         verify(path, facts)

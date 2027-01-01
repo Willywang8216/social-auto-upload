@@ -12,6 +12,7 @@ from pathlib import Path
 from typing import Iterable, Iterator, Sequence
 
 from utils.conf_defaults import BASE_DIR, default_db_path
+from myUtils import media_size
 
 DB_PATH = default_db_path()
 
@@ -972,16 +973,17 @@ def _ensure_artifact_file_record(conn: sqlite3.Connection, local_path: str) -> i
     from pathlib import Path as _Path
 
     name = _Path(raw).name
-    size: float | None = None
+    size_bytes: int | None = None
     try:
         candidate_path = _Path(raw)
         if candidate_path.is_file():
-            size = float(candidate_path.stat().st_size)
+            size_bytes = int(candidate_path.stat().st_size)
     except OSError:
-        size = None
+        size_bytes = None
+    facts = media_size.byte_facts(size_bytes) if size_bytes else {"filesize": None, "size_bytes": None}
     cursor = conn.execute(
-        "INSERT INTO file_records (filename, filesize, file_path) VALUES (?, ?, ?)",
-        (name, size, relative or raw),
+        "INSERT INTO file_records (filename, filesize, file_path, size_bytes) VALUES (?, ?, ?, ?)",
+        (name, facts["filesize"], relative or raw, facts["size_bytes"]),
     )
     return int(cursor.lastrowid)
 

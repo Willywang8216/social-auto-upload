@@ -521,7 +521,9 @@
       <el-table :data="materialsList" max-height="420" @selection-change="onMaterialSelectionChange">
         <el-table-column type="selection" width="48" />
         <el-table-column prop="filename" label="檔名" />
-        <el-table-column prop="filesize" label="大小 (MB)" width="120" />
+        <el-table-column prop="filesize" label="大小 (MB)" width="120">
+          <template #default="scope">{{ materialSizeLabel(scope?.row) }}</template>
+        </el-table-column>
       </el-table>
       <template #footer>
         <el-button @click="materialLibraryVisible = false">取消</el-button>
@@ -576,6 +578,7 @@ import { getToken } from '@/utils/auth'
 import { buildApiUrl } from '@/utils/api-url'
 import { publishCenterApi } from '@/api/publish-center'
 import { materialApi } from '@/api/material'
+import { materialSizeBytes, materialSizeLabel } from '@/utils/format-bytes'
 import { tiktokApi } from '@/api/tiktok'
 import TikTokPostSettings from '@/components/TikTokPostSettings.vue'
 import TikTokReviewModal from '@/components/TikTokReviewModal.vue'
@@ -1376,7 +1379,7 @@ function addMaterialsFromLibrary() {
     mediaFiles.value.push({
       path,
       name: material.filename,
-      size: material.filesize ? material.filesize * 1024 * 1024 : 0,
+      size: materialSizeBytes(material),
     })
     // Fetch video duration for TikTok validation
     if (isVideo(material.filename)) fetchVideoDuration(path)

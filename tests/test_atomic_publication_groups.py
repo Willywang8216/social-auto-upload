@@ -617,3 +617,21 @@ def test_permission_denial_before_complete_group_install_leaves_no_prefix(setup,
         setup.finalize(case)
     assert _counts(setup) == (0, 0, 0)
     check.assert_called_once()
+
+
+def test_legacy_mib_filesize_is_not_treated_as_fractional_bytes(setup):
+    """The upload paths historically stored MiB in ``filesize``.
+
+    Preparation must measure the real local source instead of rejecting
+    ``0.06`` as a fractional byte count, while ``size_bytes`` remains the
+    authoritative field when present.
+    """
+    case = setup.make(count=1)
+    filesize_mib = round(case.source.stat().st_size / (1024 * 1024), 2)
+    with campaigns._connect(setup.db) as conn, conn:
+        conn.execute(
+            "UPDATE file_records SET size_bytes=NULL, filesize=? WHERE id=?",
+            (filesize_mib, case.fid),
+        )
+    result = setup.finalize(case)
+    _assert_complete(setup, case, result)

@@ -24,6 +24,7 @@ logger = logging.getLogger(__name__)
 
 from myUtils import media_pipeline
 from myUtils import platform_limits, text_limits, image_compliance, media_compliance, youtube_links
+from myUtils import instagram_login_auth
 from myUtils import tiktok_auth, tiktok_delivery
 from myUtils import delivery, generic_delivery
 
@@ -1585,6 +1586,15 @@ def _is_youtube_refresh_token_expired(config: dict[str, Any]) -> bool:
 
 def _maybe_refresh_meta_token(config: dict[str, Any], platform: str, *, session=None) -> dict[str, Any]:
     """Refresh and verify the full exact-identity credential set, or change none."""
+    if str(config.get('authMode') or '') == 'instagram_login':
+        # Instagram Login has one long-lived Instagram user token and no Page
+        # credential, so metaUserAccessToken is legitimately absent.
+        deadline = _parse_iso_datetime(config.get('accessTokenExpiresAt'))
+        if deadline is None or deadline > _utc_now() + timedelta(seconds=300):
+            return config
+        from myUtils import token_maintenance
+        patch = token_maintenance.maintain_meta(config, platform, mode='auto', margin_seconds=300, session=session)
+        return {**config, **patch}
     if not config.get('metaUserAccessToken') or not _is_meta_token_stale(config):
         return config
     from myUtils import token_maintenance
@@ -1772,10 +1782,11 @@ def publish_facebook_sync(account, payload: dict, *, session=None) -> dict[str, 
 
 
 def _instagram_create_container(http, ig_user_id: str, access_token: str, data: dict,
-                                *, payload=None, operation="container") -> str:
+                                *, payload=None, operation="container", root=None) -> str:
     from myUtils.meta_delivery import create_container
     return create_container(http, platform="instagram", user_id=ig_user_id, access_token=access_token,
-                            payload=payload if payload is not None else {}, data=data, operation=operation)
+                            payload=payload if payload is not None else {}, data=data, operation=operation,
+                            root=root)
 
 
 def _wait_for_container_status(
@@ -1786,6 +1797,7 @@ def _wait_for_container_status(
     platform: str,
     timeout: float = 180.0,
     interval: float = 2.0,
+    root: str | None = None,
 ) -> str:
     """Poll a created media container until it is FINISHED (or PUBLISHED).
 
@@ -1802,7 +1814,7 @@ def _wait_for_container_status(
     and only succeeded on a retry - or not at all. A slow container is normal
     here, and waiting costs far less than a dead target.
     """
-    root, field, requested_fields = _container_status_field(platform)
+    root, field, requested_fields = _container_status_field(platform, root=root)
     deadline = time.monotonic() + timeout
     last_status = "UNKNOWN"
     last_body: dict[str, Any] = {}
@@ -1857,7 +1869,7 @@ def _wait_for_container_status(
     )
 
 
-def _container_status_field(platform: str) -> tuple[str, str, str]:
+def _container_status_field(platform: str, *, root: str | None = None) -> tuple[str, str, str]:
     """Status endpoint root, status field name, and fields to request.
 
     The requested-fields string matters: Meta only returns a field when it is
@@ -1868,7 +1880,7 @@ def _container_status_field(platform: str) -> tuple[str, str, str]:
     field, so request that alongside ``status_code``.
     """
     if platform == "instagram":
-        return FACEBOOK_GRAPH_ROOT, "status_code", "status_code,status"
+        return root or FACEBOOK_GRAPH_ROOT, "status_code", "status_code,status"
     return THREADS_GRAPH_ROOT, "status", "status,error_message"
 
 
@@ -1881,7 +1893,7 @@ def validate_instagram_config_live(config: dict[str, Any], *, session=None) -> d
         raise PreparedPublishError("Instagram validation requires accessToken or accessTokenEnv")
     http = _get_session(session)
     response = http.get(
-        f"{FACEBOOK_GRAPH_ROOT}/{ig_user_id}",
+        f"{instagram_login_auth.api_root(config)}/{ig_user_id}",
         params={"fields": "id,username", "access_token": access_token},
         timeout=120,
     )
@@ -1907,6 +1919,7 @@ def publish_instagram_sync(account, payload: dict, *, session=None) -> dict:
         raise PreparedPublishError("Instagram publish requires accessToken or accessTokenEnv")
 
     http = _get_session(session)
+    root = instagram_login_auth.api_root(config)
     message = _enforce_message_limit(_payload_message(payload), "instagram", payload=payload)
     first_comment = _first_comment_text(payload)
 
@@ -1915,7 +1928,7 @@ def publish_instagram_sync(account, payload: dict, *, session=None) -> dict:
         if prior is not None:
             return finish_container(http, platform="instagram", user_id=ig_user_id,
                                     access_token=access_token, payload=payload, container_id=prior["id"],
-                                    finalize=not bool(first_comment))
+                                    finalize=not bool(first_comment), root=root)
         # A saved container bypasses all local-media validation above this point.
         _validate_immutable_media(payload, "instagram", config)
         artifacts = payload.get("artifacts") or []
@@ -1938,6 +1951,7 @@ def publish_instagram_sync(account, payload: dict, *, session=None) -> dict:
                 access_token,
                 {"media_type": "REELS", "video_url": public_url, "caption": message},
                 payload=payload,
+                root=root,
             )
         elif len(media["images"]) > 1:
             child_ids = []
@@ -1951,7 +1965,7 @@ def publish_instagram_sync(account, payload: dict, *, session=None) -> dict:
                         ig_user_id,
                         access_token,
                         {"image_url": public_url, "is_carousel_item": "true"},
-                        payload=payload, operation=f"child:{index}",
+                        payload=payload, operation=f"child:{index}", root=root,
                     )
                 )
             container_id = _instagram_create_container(
@@ -1960,6 +1974,7 @@ def publish_instagram_sync(account, payload: dict, *, session=None) -> dict:
                 access_token,
                 {"media_type": "CAROUSEL", "children": ",".join(child_ids), "caption": message},
                 payload=payload,
+                root=root,
             )
         elif media["images"]:
             public_url = media["images"][0].get("public_url") or ""
@@ -1971,13 +1986,14 @@ def publish_instagram_sync(account, payload: dict, *, session=None) -> dict:
                 access_token,
                 {"image_url": public_url, "caption": message},
                 payload=payload,
+                root=root,
             )
         else:
             raise PreparedPublishError("Instagram publish requires at least one image or video")
 
         return finish_container(http, platform="instagram", user_id=ig_user_id,
                                 access_token=access_token, payload=payload, container_id=container_id,
-                                finalize=not bool(first_comment))
+                                finalize=not bool(first_comment), root=root)
 
     try:
         post_result = _do_post()

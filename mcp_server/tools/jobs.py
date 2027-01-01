@@ -113,25 +113,9 @@ def register(mcp: FastMCP) -> None:
                 db_path=resolve_db_path(db_path),
             )
             out = []
+            from sau_backend import _scheduled_target_payload
             for target, job_meta in rows:
-                out.append(
-                    {
-                        "targetId": target["id"],
-                        "jobId": target["job_id"],
-                        "platform": job_meta.get("platform"),
-                        "profileId": job_meta.get("profile_id"),
-                        "title": job_meta.get("title") or "Untitled",
-                        "accountRef": target["account_ref"],
-                        "fileRef": target["file_ref"],
-                        "scheduleAt": target["schedule_at"],
-                        "status": target["status"],
-                        "attempts": target["attempts"],
-                        "lastError": target["last_error"],
-                        "deliveryState": target.get("delivery_state"),
-                        "retryEligibility": target.get("retryEligibility", {"allowed": False}),
-                        "readiness": target.get("readiness", {}),
-                    }
-                )
+                out.append(_scheduled_target_payload(target, job_meta))
             return out
         except Exception as exc:  # noqa: BLE001
             return [error_payload(exc)]  # type: ignore[list-item]
@@ -152,7 +136,8 @@ def register(mcp: FastMCP) -> None:
     ) -> dict[str, Any]:
         try:
             target = job_runtime.reschedule_target(
-                int(target_id), schedule_at, db_path=resolve_db_path(db_path))
+                int(target_id), schedule_at, db_path=resolve_db_path(db_path),
+                enforce_window=True)
             return _target_to_payload(target)
         except Exception as exc:  # noqa: BLE001
             return error_payload(exc)
@@ -231,6 +216,9 @@ def register(mcp: FastMCP) -> None:
     )
     def jobs_run(db_path: str | None = None) -> dict[str, Any]:
         try:
+            from myUtils.runtime import embedded_enabled
+            if not embedded_enabled():
+                return {"ok": False, "error": "jobs_run is unavailable when the dedicated worker owns publishing"}
             from sau_backend import default_executor, run_worker_drain
         except Exception as exc:  # noqa: BLE001
             return error_payload(exc)

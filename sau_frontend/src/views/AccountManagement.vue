@@ -409,6 +409,16 @@
 
             <!-- OAuth method -->
             <div v-if="connectMethod === 'oauth'" class="qr-wrap">
+              <div v-if="connectData.platform === 'instagram'" style="width:100%;display:flex;gap:10px;flex-wrap:wrap;margin-bottom:12px">
+                <label style="display:flex;align-items:center;gap:6px;font-size:13px">
+                  <input type="radio" value="instagram_login" v-model="connectAuthMode" />
+                  用 Instagram 登入連接
+                </label>
+                <label style="display:flex;align-items:center;gap:6px;font-size:13px">
+                  <input type="radio" value="facebook_login" v-model="connectAuthMode" />
+                  用 Facebook 登入連接（經粉專）
+                </label>
+              </div>
               <div class="qr-box" style="display:flex;align-items:center;justify-content:center">
                 <component :is="icons.oauth" :width="36" :height="36" />
               </div>
@@ -1018,6 +1028,7 @@ const onReauth = (acct) => {
     profile: acct.profileName || acct.profileNameLegacy || '',
     profileId: acct.profileId,
     accountId: acct.id,
+    authMode: acct.authMode || 'facebook_login',
   })
 }
 const onRefreshToken = async (acct) => {
@@ -1071,6 +1082,7 @@ const runHealthCheck = async () => {
 /* Connect modal */
 const showConnect = ref(false)
 const connectMethod = ref('qr')
+const connectAuthMode = ref('facebook_login')
 const connectData = ref({ platform: null, account: '', accountId: null, profile: '', profileId: null, paste: '', config: {} })
 const connectProfiles = ref([])
 let oauthCleanup = null
@@ -1127,14 +1139,12 @@ const openConnect = (initial = {}) => {
     platform: initial.platform || null,
     account: initial.account || '',
     accountId: initial.accountId ?? null,
-    // Prefer the explicit profile id when the caller has one (e.g. onReauth
-    // from an existing card) — that way the modal lands on the right profile
-    // immediately, not the first profile in the list.
     profileId: initial.profileId ?? null,
     profile: initial.profile || '',
     paste: '',
     config: {},
   }
+  connectAuthMode.value = initial.authMode || 'facebook_login'
   // Default to OAuth for platforms that support it; remaining manual-capable
   // platforms (bluesky, telegram, discord…) default to the "Configure
   // manually" tab; only cookie-first platforms fall back to QR/browser login.
@@ -1205,6 +1215,7 @@ const doOAuthConnect = async () => {
     }
 
     const payload = { accountId, accountName, profileId }
+    if (platform === 'instagram') payload.authMode = connectAuthMode.value
     const api = { tiktok: tiktokApi, facebook: metaApi, instagram: metaApi, threads: threadsApi,
       youtube: youtubeApi, twitter: twitterApi }[platform]
     if (!api) throw new Error('OAuth is not supported for this platform')
