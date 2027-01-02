@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import base64
+import itertools
 import json
 import logging
 import os
@@ -17,7 +18,6 @@ try:
     import requests
 except ModuleNotFoundError:  # pragma: no cover - environment-specific
     requests = None
-
 
 logger = logging.getLogger(__name__)
 
@@ -387,6 +387,32 @@ def _resolve_endpoints(api_base_url: str | None, api_key: str | None, model: str
              "protocol": "openai"}]
 
 
+POOL_ROTATION_ENV = "SAU_LLM_POOL_ROTATION"
+_pool_cursor = itertools.count()
+_pool_lock = threading.Lock()
+
+
+def _round_robin_enabled() -> bool:
+    return os.environ.get(POOL_ROTATION_ENV, "").strip().lower() in {
+        "round_robin", "round-robin", "roundrobin", "rr", "1", "true",
+    }
+
+
+def _pool_order(endpoints: list[dict]) -> list[dict]:
+    """Start successive pool calls at different keys when rotation is enabled.
+
+    Default stays failover-only (always index 0) so an operator keeps a
+    predictable primary. With ``SAU_LLM_POOL_ROTATION=round_robin`` each call
+    advances the starting key, which spreads load across equal-priority
+    accounts; the remaining endpoints still form the failover chain.
+    """
+    if len(endpoints) < 2 or not _round_robin_enabled():
+        return endpoints
+    with _pool_lock:
+        start = next(_pool_cursor) % len(endpoints)
+    return endpoints[start:] + endpoints[:start]
+
+
 _PROTOCOLS = ("openai", "anthropic")
 
 
@@ -598,6 +624,8 @@ def generate_chat_completion(
     images: Sequence[str | Path] | None = None,
 ) -> ChatCompletionResult:
     endpoints = _resolve_endpoints(api_base_url, api_key, model)
+    if not (api_base_url or api_key):
+        endpoints = _pool_order(endpoints)
 
     if session is None:
         if requests is None:
@@ -963,11 +991,11 @@ def embed(
     # A dedicated embedding endpoint is preferred over walking the chat pool:
     # most chat gateways are chat-only, and every dead hop before the working
     # one adds seconds to each retrieval query, not just to a bulk index run.
-    endpoints = _resolve_endpoints(
-        api_base_url or os.environ.get("SAU_LLM_EMBED_API_BASE_URL") or None,
-        api_key or os.environ.get("SAU_LLM_EMBED_API_KEY") or None,
-        resolved_model,
-    )
+    embed_base = api_base_url or os.environ.get("SAU_LLM_EMBED_API_BASE_URL") or None
+    embed_key = api_key or os.environ.get("SAU_LLM_EMBED_API_KEY") or None
+    endpoints = _resolve_endpoints(embed_base, embed_key, resolved_model)
+    if not (embed_base or embed_key):
+        endpoints = _pool_order(endpoints)
 
     def _parse(payload) -> list[list[float]] | None:
         """``data[].embedding`` in input order, or None when the reply is unusable."""

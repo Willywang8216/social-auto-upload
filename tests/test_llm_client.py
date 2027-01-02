@@ -162,6 +162,32 @@ class LlmRotationTests(unittest.TestCase):
                 llm_client.generate_chat_completion("system", "user", session=session)
         self.assertEqual(len(session.calls), 2)
 
+    def test_pool_round_robin_advances_the_starting_key_only_when_enabled(self) -> None:
+        pool = json.dumps(
+            [
+                {"base_url": "https://a.example.com", "api_key": "k1"},
+                {"base_url": "https://b.example.com", "api_key": "k2"},
+                {"base_url": "https://c.example.com", "api_key": "k3"},
+            ]
+        )
+        payload = {"choices": [{"message": {"content": "OK"}}]}
+        # Default stays failover-only: the first entry is always primary.
+        session = _FakeSession(payload)
+        with patch.dict(os.environ, {"SAU_LLM_POOL": pool, "SAU_LLM_POOL_ROTATION": ""}, clear=False):
+            for _ in range(2):
+                llm_client.generate_chat_completion("system", "user", session=session)
+        self.assertEqual(
+            [call["url"] for call in session.calls],
+            ["https://a.example.com/v1/chat/completions"] * 2,
+        )
+        # Enabled: consecutive calls start at a different key.
+        session = _FakeSession(payload)
+        with patch.dict(os.environ, {"SAU_LLM_POOL": pool, "SAU_LLM_POOL_ROTATION": "round_robin"}, clear=False):
+            for _ in range(3):
+                llm_client.generate_chat_completion("system", "user", session=session)
+        hosts = [call["url"].split("/")[2] for call in session.calls]
+        self.assertEqual(len(set(hosts)), 3)
+
 
 if __name__ == "__main__":
     unittest.main()
