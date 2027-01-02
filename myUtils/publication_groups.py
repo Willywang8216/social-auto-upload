@@ -18,7 +18,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Callable
 
-from myUtils import account_identity, campaigns, content_rules, destination_pacing, jobs
+from myUtils import account_identity, campaigns, content_rating, content_rules, destination_pacing, jobs
 from myUtils import media_compliance, media_groups, media_integrity, media_size, platform_capabilities
 from myUtils import publish_admission, publish_media_guard, publish_readiness
 
@@ -87,6 +87,7 @@ class PublicationGroup:
     source_items: str
     source_files: tuple[tuple[str, tuple], ...]
     saved_post_ids: tuple[int, ...] = ()
+    sfw_sources: tuple[tuple[int, str], ...] = ()
 
     @property
     def account_ref(self) -> str:
@@ -161,6 +162,7 @@ def _source_evidence(db_path, campaign, media_files, post_groups, platform):
     # Close the read transaction BEFORE any hashing, probing or filesystem work.
     rows = [(row["id"], _json(row)) for row in records]
     paths = {}
+    sfw_sources = []
 
     def verify(path, artifact):
         resolved = str(Path(path).resolve())
@@ -184,6 +186,9 @@ def _source_evidence(db_path, campaign, media_files, post_groups, platform):
         # Measure legacy source facts locally; never invent/persist a registry SHA.
         facts = media_integrity.verify_artifact(path, expected)
         verify(path, facts)
+        if (content_rating.rating_for_filename(row['filename']) == content_rating.RATING_SFW
+                and not content_rating.explicitly_nsfw(row['file_path'])):
+            sfw_sources.append((row['id'], facts['sha256']))
     videos = [a for artifacts, _ in post_groups for a in artifacts if publish_media_guard.media_kind(a) == "video"]
     sources = list(dict.fromkeys(a.get("source_file_record_id") for a in videos))
     for source_id in sources:
@@ -212,7 +217,21 @@ def _source_evidence(db_path, campaign, media_files, post_groups, platform):
         origin, checksum = metadata.get("origin_source_path"), metadata.get("origin_source_sha256")
         if origin and checksum:
             verify(origin, {"sha256": checksum})
-    return tuple(rows), _json(items), tuple(paths.items())
+    return tuple(rows), _json(items), tuple(paths.items()), tuple(sfw_sources) if len(sfw_sources) == len(records) else ()
+
+
+def _approved_sfw_sources(campaign, sources, *options):
+    # An explicit NSFW declaration can tighten the original filename rating;
+    # a positive flag cannot replace the exact verified registered sources.
+    metadata = campaign.metadata or {}
+    request = metadata.get(campaigns.PREP_REQUEST_KEY) or {}
+    if not isinstance(request, dict):
+        return ()
+    declarations = (metadata, request, request.get('options') or {}, *options)
+    if any(str(item.get(key) or '').strip().lower() == 'nsfw'
+           for item in declarations if isinstance(item, dict) for key in ('contentRating', 'sfwFlag')):
+        return ()
+    return sources
 
 
 def _saved_draft(conn, campaign, account_id):
@@ -557,7 +576,8 @@ def install_group(group: PublicationGroup, *, db_path: Path, now: datetime) -> l
                         bound = replace(spec, payload=payload,
                             targets=[(group.account_ref, f"campaign_post:{post.id}", slots[index])])
                         result.append(jobs.enqueue_job_in_transaction(conn, bound, workspace_id=group.workspace_id,
-                            campaign_post_id=post.id, prep_fence=fence, admission_snapshot=snapshot, calendar_now=now))
+                            campaign_post_id=post.id, prep_fence=fence, admission_snapshot=snapshot,
+                            calendar_now=now, verified_sfw_sources=group.sfw_sources))
                     # A missing link/target (including a trigger suppressing one)
                     # is a rollback, not a successfully installed queued prefix.
                     installed = _existing(conn, group)
@@ -618,7 +638,7 @@ def finalize_campaign(
                 video_limits=(request_data.get("_preparationLimits") or {}).get(account.platform))
             if not post_groups or len(post_groups) > media_compliance.MAX_PARTS:
                 raise PublicationGroupConflict("Publication requires a bounded complete ordered part set")
-            source_rows, source_items, source_files = _source_evidence(db_path, campaign, media_files, post_groups, account.platform)
+            source_rows, source_items, source_files, sfw_sources = _source_evidence(db_path, campaign, media_files, post_groups, account.platform)
             kinds = {publish_media_guard.media_kind(a) for values, _ in post_groups for a in values
                      if not publish_media_guard.is_support_artifact(a) and not publish_media_guard.is_context_artifact(a)}
             kind = next(iter(kinds)) if len(kinds) == 1 else None
@@ -652,7 +672,8 @@ def finalize_campaign(
                 payload["publicationGroup"] = {"id": identifier, "index": index, "count": len(payloads)}
             group = PublicationGroup(campaign, account.id, workspace, identity, context["provider"], context["fingerprint"],
                 profile_facts, identifier, tuple(payloads), tuple(file_ids), base, offset_index,
-                source_rows, source_items, source_files)
+                source_rows, source_items, source_files,
+                sfw_sources=_approved_sfw_sources(campaign, sfw_sources, request_data, options))
             groups.append((group, label))
             offset_index += len(payloads)
         except PublicationGroupConflict:
@@ -761,7 +782,7 @@ def publish_saved_campaign(campaign, *, db_path, load_media_files, artifact_payl
             backup_compatible=context["provider"] == "sociamonials")
         if len(prepared) != len(posts) or not 1 <= len(prepared) <= media_compliance.MAX_PARTS:
             raise PublicationGroupConflict("Saved drafts do not cover the complete ordered media set; preparation/review required")
-        rows, items, files = _source_evidence(db_path, campaign, media_files, prepared, account.platform)
+        rows, items, files, sfw_sources = _source_evidence(db_path, campaign, media_files, prepared, account.platform)
         payloads = []
         for index, (post, (values, file_ids)) in enumerate(zip(posts, prepared), 1):
             registered_ids = json.loads(post["file_record_ids_json"]) if post["file_record_ids_json"] else None
@@ -785,7 +806,7 @@ def publish_saved_campaign(campaign, *, db_path, load_media_files, artifact_payl
             payload["publicationGroup"] = {"id": group_id, "index": index, "count": len(payloads)}
         group = PublicationGroup(campaign, identifier, workspace, identity, context["provider"], context["fingerprint"],
             profile_facts, group_id, tuple(payloads), tuple(None for _ in posts), _base_time(campaign, None), 0, rows, items, files,
-            tuple(post["id"] for post in publishable))
+            tuple(post["id"] for post in publishable), _approved_sfw_sources(campaign, sfw_sources))
         groups.append((group, posts))
     for _attempt in range(MAX_CALENDAR_RECHECKS):
         planned_bookings = {}
@@ -818,7 +839,7 @@ def publish_saved_campaign(campaign, *, db_path, load_media_files, artifact_payl
             if any(account_facts[group.account_ref].get("fingerprint") != group.configuration
                    or account_facts[group.account_ref].get("provider") != group.provider for group, _posts in owners):
                 raise publish_admission.AdmissionError("Destination configuration changed after media planning", "configuration_changed")
-            specs.append((post, spec, snapshot))
+            specs.append((post, spec, snapshot, owners[0][0].sfw_sources))
         retry_calendar = False
         with po.slot_reservation_lock(db_path), campaigns._connect(db_path) as conn:
             conn.execute("BEGIN IMMEDIATE")
@@ -835,14 +856,14 @@ def publish_saved_campaign(campaign, *, db_path, load_media_files, artifact_payl
                     slots = _slots(group, checked.setdefault(group.identity, booked), now)
                     if slots != [account_slots[(group.account_id, post["id"])] for post in posts]:
                         retry_calendar = True
-                for _post, spec, snapshot in specs:
+                for _post, spec, snapshot, _sfw_sources in specs:
                     publish_admission.validate_admission_snapshot(conn, spec, snapshot)
                 if retry_calendar:
                     conn.rollback()
                 else:
                     result = [jobs.enqueue_job_in_transaction(conn, spec, workspace_id=workspace,
-                        campaign_post_id=post["id"], admission_snapshot=snapshot, calendar_now=now)
-                        for post, spec, snapshot in specs]
+                        campaign_post_id=post["id"], admission_snapshot=snapshot, calendar_now=now,
+                        verified_sfw_sources=sfw_sources) for post, spec, snapshot, sfw_sources in specs]
                     for post, job in zip(publishable, result):
                         row = conn.execute("SELECT status,last_published_job_id FROM campaign_posts WHERE id=?", (post["id"],)).fetchone()
                         count = conn.execute("SELECT COUNT(*) FROM publish_job_targets WHERE job_id=?", (job.id,)).fetchone()[0]

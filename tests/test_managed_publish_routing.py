@@ -34,6 +34,16 @@ def test_primary_route_requires_explicit_single_matching_destination():
             sm.prefers_sociamonials({"config": config}, platform="threads")
 
 
+def test_direct_only_threads_never_inherits_a_legacy_managed_mapping(monkeypatch):
+    mapping = managed_config()['sociamonials']
+    monkeypatch.setitem(sm.SAU_ACCOUNT_TO_SOCIAMONIALS, 900, mapping)
+    settings = {'sociamonials': {'accounts': {'900': mapping}}}
+    direct_only = {'config': {'publishingProvider': 'direct', 'sociamonials': None}}
+    assert not sm.prefers_sociamonials(direct_only, platform='threads')
+    assert sm.resolve_mapping(900, platform='threads', account=direct_only, settings=settings) is None
+    assert sm.resolve_mapping(900, platform='threads', account=direct_only) is None
+
+
 @pytest.fixture
 def database(tmp_path):
     path = tmp_path / "routing.db"

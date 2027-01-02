@@ -149,3 +149,41 @@ def test_incomplete_receipt_requires_review_instead_of_create(queue):
     asyncio.run(PublishWorker(provider, db_path=path)._run_target_inline(target))
     provider.assert_not_called()
     assert jobs.get_target(target.id, db_path=path).status == 'needs_review'
+
+
+def test_unknown_campaign_media_is_visible_without_a_claim(queue, monkeypatch):
+    db, path = queue
+    monkeypatch.setattr(jobs, '_now_iso', lambda: '2027-01-01T00:00:00')
+    db.execute("UPDATE publish_jobs SET payload_json=?", (json.dumps({
+        'contentRating': 'sfw', 'artifacts': [{'local_path': 'image1of1.jpg'}]}),))
+    db.execute("UPDATE publish_job_targets SET schedule_at='2026-12-26T01:00:00'")
+    assert not jobs.claim_next_targets(db_path=path)
+    target = jobs.get_target(1, db_path=path)
+    assert (target.status, target.attempts, target.last_error) == ('pending', 0, None)
+    assert target.schedule_at == '2026-12-26T01:00:00'
+    readiness = target.to_dict()['readiness']
+    assert readiness['ready'] is False and readiness['reasonCode'] == 'media_classification_required'
+    from sau_backend import _scheduled_target_payload
+    listed, = jobs.list_scheduled_targets(db_path=path)
+    assert _scheduled_target_payload(*listed)['readiness']['reasonCode'] == readiness['reasonCode']
+    from myUtils.queue_doctor import explain_unclaimable
+    assert 'media_classification_required' in explain_unclaimable(db, '2027-01-01')[0]['reasons']
+    assert not jobs.claim_next_targets(db_path=path)
+    assert target == jobs.get_target(1, db_path=path)
+
+
+def test_capacity_hold_is_visible_and_expires_without_consuming_attempt(queue, monkeypatch):
+    db, path = queue
+    monkeypatch.setattr(jobs, 'DAILY_PUBLISH_CAP', 1)
+    monkeypatch.setattr(jobs, '_now_iso', lambda: '2030-01-01T10:00:00')
+    db.execute("UPDATE publish_job_targets SET status='succeeded',finished_at='2030-01-01T02:00:00'")
+    add(db, 2)
+    db.execute("UPDATE publish_job_targets SET file_ref='sfw_repeat.mp4',schedule_at='2030-01-01T09:00:00' WHERE id=2")
+    assert not jobs.claim_next_targets(db_path=path)
+    target = jobs.get_target(2, db_path=path)
+    assert target.attempts == 0 and target.status == 'pending'
+    assert target.to_dict()['readiness']['reasonCode'] == 'daily_publish_cap'
+    monkeypatch.setattr(jobs, '_now_iso', lambda: '2030-01-02T00:00:00')
+    assert target.to_dict()['readiness'] == {}
+    claimed, = jobs.claim_next_targets(db_path=path)
+    assert claimed.id == 2 and claimed.attempts == 1 and not claimed.checkpoint.get('queue_hold')

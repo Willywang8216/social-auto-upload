@@ -400,8 +400,8 @@ def explain_unclaimable(conn: sqlite3.Connection, now: str) -> list[dict]:
     """Why a due target cannot or should not be claimed right now."""
     rows = conn.execute(
         """
-        SELECT t.id, t.status, t.schedule_at, t.account_ref, t.next_attempt_at,
-               t.checkpoint_json, j.status AS job_status,
+        SELECT t.id, t.job_id, t.file_ref, t.status, t.schedule_at, t.account_ref, t.next_attempt_at,
+               t.checkpoint_json, j.status AS job_status, j.platform, j.payload_json,
                (SELECT c.status FROM campaign_posts cp JOIN campaigns c ON c.id = cp.campaign_id
                  WHERE ('campaign_post:' || cp.id) = t.file_ref) AS campaign_status,
                (SELECT COUNT(*) FROM accounts a
@@ -415,6 +415,8 @@ def explain_unclaimable(conn: sqlite3.Connection, now: str) -> list[dict]:
         (now,),
     ).fetchall()
     out: list[dict] = []
+    from myUtils import jobs
+    touched = jobs._account_content_keys(conn, now) if rows and jobs.DAILY_PUBLISH_CAP > 0 else {}
     for row in rows:
         reasons = []
         if row["job_status"] not in ("pending", "running", "awaiting_delivery"):
@@ -427,6 +429,15 @@ def explain_unclaimable(conn: sqlite3.Connection, now: str) -> list[dict]:
             reasons.append("account missing or disabled")
         if _exhausted(row["checkpoint_json"]):
             reasons.append("prerequisites exhausted")
+        checkpoint = jobs._decode_checkpoint(row['checkpoint_json'])
+        if 'provider_receipt' not in checkpoint:
+            try:
+                payload = json.loads(row['payload_json'] or '{}')
+            except ValueError:
+                payload = None
+            hold = jobs._claim_policy_hold(row, row['platform'], payload, checkpoint, touched)
+            if hold:
+                reasons.append(hold)
         out.append({
             "target_id": row["id"],
             "schedule_at": row["schedule_at"],

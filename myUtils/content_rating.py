@@ -65,6 +65,11 @@ def _strip_derivatives(stem: str) -> str:
     return stem
 
 
+def explicitly_nsfw(name: str) -> bool:
+    """True for an explicit NSFW tag, as opposed to an unlabelled derivative."""
+    return bool(_NSFW_TOKEN.search(_strip_derivatives(PurePath(str(name)).stem.strip())))
+
+
 def rating_for_filename(name: str) -> str:
     """``sfw`` when the stem starts or ends with the token ``sfw``; else ``nsfw``.
 

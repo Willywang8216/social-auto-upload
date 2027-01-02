@@ -128,7 +128,7 @@ class Target:
         out = asdict(self)
         out.pop("lease_token", None)
         out["retryEligibility"] = retry_eligibility(self)
-        out["readiness"] = self.checkpoint.get("readiness", {})
+        out["readiness"] = _queue_hold_readiness(self) or self.checkpoint.get("readiness", {})
         return _safe_data(out)
 
 
@@ -370,7 +370,7 @@ def _claimable_clause(now: str) -> tuple[str, list]:
 
 
 def _eligible_targets(conn: sqlite3.Connection, now: str, excluded_accounts=(), *,
-                      prepare_ahead_seconds: float = 0, enforce_policy: bool = False):
+                      prepare_ahead_seconds: float = 0, enforce_policy: bool = False, observe_hold=None):
     """Due work plus a bounded warming window for implementation-owned sources."""
     excluded_accounts = tuple(excluded_accounts)
     account_keys = canonical_account_keys(conn, excluded_accounts)
@@ -444,15 +444,13 @@ def _eligible_targets(conn: sqlite3.Connection, now: str, excluded_accounts=(), 
                     payload = None
                 gate[job_id] = (job[0], payload)
             platform, payload = gate[job_id]
-            if platform in NSFW_RESTRICTED_PLATFORMS and not _media_allowed(
-                    payload, row['file_ref'], checkpoint, preparing=True):
+            if DAILY_PUBLISH_CAP > 0 and touched is None:
+                touched = _account_content_keys(conn, now)
+            reason = _claim_policy_hold(row, platform, payload, checkpoint, touched or {})
+            if reason:
+                if observe_hold is not None:
+                    observe_hold(row, checkpoint, reason)
                 continue
-            if DAILY_PUBLISH_CAP > 0:
-                if touched is None:
-                    touched = _account_content_keys(conn, now)
-                bucket = touched.get(str(row['account_ref'] or ''), set())
-                if len(bucket) >= DAILY_PUBLISH_CAP and _content_key(row['file_ref'], job_id) not in bucket:
-                    continue
         held.add(account_key)
         yield row
 
@@ -570,7 +568,7 @@ def enqueue_job(spec: JobSpec, *, workspace_id: str | None = None, db_path: Path
 def enqueue_job_in_transaction(
     conn: sqlite3.Connection, spec: JobSpec, *, workspace_id: str | None = None,
     campaign_post_id: int | None = None, prep_fence: tuple[str, int] | None = None,
-    admission_snapshot=None, calendar_now=None,
+    admission_snapshot=None, calendar_now=None, verified_sfw_sources=None,
 ) -> Job:
     """Insert/link one member in the caller's atomic complete-group transaction.
 
@@ -658,6 +656,19 @@ def enqueue_job_in_transaction(
                    "mode": PROSPECTIVE_ADMISSION_MODE if raw and not admission_snapshot.ready else "validate_only"},
                    "readiness": copy.deepcopy(spec.payload.get("publishReadiness") or {}),
                    "provider_budget_baseline": 0}
+        if (verified_sfw_sources is not None and campaign_post_id is not None
+                and admission_snapshot.ready and spec.platform in NSFW_RESTRICTED_PLATFORMS
+                and spec.payload.get('artifacts')):
+            manifest = _prepared_campaign_manifest(spec.payload)
+            registered = {fact[1] for fact in json.loads(admission_snapshot.facts_json)['registry']
+                          if fact[0] == 'campaign_artifacts'}
+            sources = dict(verified_sfw_sources)
+            # Only the fenced campaign installer supplies these source hashes.
+            # Neither caller JSON nor an older queue row can grant this proof.
+            initial['admission']['verified_sfw_artifacts'] = (
+                {'campaign_id': spec.payload['campaignId'], 'artifacts': manifest}
+                if manifest and all(a[0] in registered and sources.get(a[1]) == a[3] for a in manifest) else None
+            )
     text, _ = _merge_checkpoint("{}", initial)
     conn.executemany(
         "INSERT INTO publish_job_targets (job_id,account_ref,file_ref,schedule_at,status,workspace_id,checkpoint_json) "
@@ -993,6 +1004,39 @@ def _nsfw_platform_blocked(platform: str, rating: str) -> bool:
             and str(platform or "").strip().lower() in NSFW_RESTRICTED_PLATFORMS)
 
 
+def _prepared_campaign_manifest(payload):
+    """Bind SFW evidence to the exact ordered, registered prepared bytes."""
+    from myUtils import media_integrity, publish_media_guard
+    campaign_id = payload.get('campaignId')
+    artifacts = payload.get('artifacts')
+    if type(campaign_id) is not int or campaign_id < 1 or not isinstance(artifacts, list) or payload.get('thumbnail'):
+        return None
+    manifest = []
+    for artifact in artifacts:
+        if not isinstance(artifact, dict) or not isinstance(artifact.get('metadata'), dict):
+            return None
+        try:
+            if publish_media_guard.is_context_artifact(artifact):
+                continue
+        except ValueError:
+            return None
+        aid, source = artifact.get('id'), artifact.get('source_file_record_id')
+        kind, metadata = artifact.get('artifact_kind'), artifact['metadata']
+        if (type(aid) is not int or aid < 1 or type(source) is not int or source < 1
+                or kind not in ('prepared_image', 'prepared_video', 'screenshot')
+                or content_rating.explicitly_nsfw(artifact.get('local_path') or '')):
+            return None
+        origin = metadata.get('origin_source_sha256') or metadata.get('source_sha256')
+        if not isinstance(origin, str) or not re.fullmatch(r'[0-9a-fA-F]{64}', origin):
+            return None
+        try:
+            sha = media_integrity.expected_sha256(artifact, required=True)
+        except ValueError:
+            return None
+        manifest.append([aid, source, kind, origin.lower(), sha])
+    return manifest or None
+
+
 def _media_allowed(payload, file_ref, checkpoint, *, preparing=False):
     """A claim to resolve an opaque reference is not approval to publish."""
     if not isinstance(payload, dict) or not isinstance(checkpoint, dict):
@@ -1000,6 +1044,17 @@ def _media_allowed(payload, file_ref, checkpoint, *, preparing=False):
     replacement = checkpoint.get('payload', {})
     if not isinstance(replacement, dict):
         return False
+    admission = checkpoint.get('admission')
+    if isinstance(admission, dict) and 'verified_sfw_artifacts' in admission:
+        verified = admission['verified_sfw_artifacts']
+        if not isinstance(verified, dict) or not verified.get('artifacts'):
+            return False
+        merged = {**payload, **replacement}
+        if any(str(document.get(key) or '').strip().lower() == 'nsfw'
+               for document in (payload, merged) for key in ('contentRating', 'sfwFlag')):
+            return False
+        return (merged.get('campaignId') == payload.get('campaignId') == verified.get('campaign_id')
+                and _prepared_campaign_manifest(payload) == verified['artifacts'] == _prepared_campaign_manifest(merged))
     if _payload_rating(payload) == 'nsfw':
         return False
     rating = _payload_rating({**payload, **replacement}) if replacement else _payload_rating(payload)
@@ -1019,7 +1074,8 @@ def dispatch_hold(target, platform, payload, *, db_path):
     """Recheck ownership after slow preparation. Call only for a new submission."""
     from myUtils.delivery import LeaseLost
     with _connect(db_path, must_exist=True) as conn:
-        if _running_target(conn, target.id, target.lease_token) is None:
+        claimed = _running_target(conn, target.id, target.lease_token)
+        if claimed is None:
             raise LeaseLost('Delivery ownership changed before dispatch')
         if target.file_ref.startswith('campaign_post:'):
             current = conn.execute(
@@ -1029,7 +1085,8 @@ def dispatch_hold(target, platform, payload, *, db_path):
             ).fetchone()
             if current is None or current[0] in (*contract.BLOCKED_CAMPAIGN_STATES, 'cancelled', 'failed'):
                 return 'Campaign is not dispatchable; review its current state'
-    if platform in NSFW_RESTRICTED_PLATFORMS and not _media_allowed(payload, target.file_ref, {}):
+    checkpoint = {'admission': _decode_checkpoint(claimed['checkpoint_json']).get('admission')}
+    if platform in NSFW_RESTRICTED_PLATFORMS and not _media_allowed(payload, target.file_ref, checkpoint):
         return 'Unverified or restricted media; check the approved file classification'
     return None
 
@@ -1079,6 +1136,37 @@ def _daily_cap_reached(conn: sqlite3.Connection, now_iso: str, *, cap: int | Non
     return bool(buckets) and all(len(keys) >= limit for keys in buckets.values())
 
 
+_QUEUE_HOLDS = {
+    'media_classification_required': ('blocked_intent', '素材分級需複核：未確認為 SFW 或產物與核對的來源不一致。請核對來源後重新準備，不會自動補發。'),
+    'daily_publish_cap': ('waiting_capacity', '此帳號的每日發布名額已用完，或正由未完成的發布占用。系統會依 UTC 日與實際交付狀態重判。'),
+}
+
+
+def _claim_policy_hold(row, platform, payload, checkpoint, touched):
+    if platform in NSFW_RESTRICTED_PLATFORMS and not _media_allowed(payload, row['file_ref'], checkpoint, preparing=True):
+        return 'media_classification_required'
+    bucket = touched.get(str(row['account_ref'] or ''), set())
+    if DAILY_PUBLISH_CAP > 0 and len(bucket) >= DAILY_PUBLISH_CAP and _content_key(row['file_ref'], row['job_id']) not in bucket:
+        return 'daily_publish_cap'
+    return None
+
+
+def _queue_hold_readiness(target):
+    hold = target.checkpoint.get('queue_hold')
+    if (target.status not in (TARGET_PENDING, TARGET_RETRYING) or not isinstance(hold, dict)
+            or 'provider_receipt' in target.checkpoint or target.checkpoint.get('submission_started')):
+        return None
+    code = hold.get('code')
+    if not isinstance(code, str) or code not in _QUEUE_HOLDS:
+        return None
+    if code == 'daily_publish_cap' and hold.get('utc_day') != _now_iso()[:10]:
+        return None  # the worker will re-evaluate current capacity
+    phase, reason = _QUEUE_HOLDS[code]
+    existing = target.checkpoint.get('readiness') or {}
+    return {'ready': False, 'phase': phase, 'reasonCode': code, 'reason': reason,
+            'provider': existing.get('provider') if isinstance(existing, dict) else None}
+
+
 def claim_next_targets(
     *,
     limit: int = 1,
@@ -1110,8 +1198,23 @@ def claim_next_targets(
         now = _now_iso()
         expires = _after_seconds(duration, now=now)
         rows = []
+        held_updates = []
+
+        def observe_hold(row, checkpoint, code):
+            # Diagnostic-only: no status, attempt, schedule, or receipt changes.
+            if len(held_updates) >= CLAIM_MAX_LIMIT or checkpoint.get('checkpoint_invalid'):
+                return
+            if _recovery_has_submission_evidence(row['checkpoint_json'], row['delivery_state']):
+                return
+            hold = {'code': code}
+            if code == 'daily_publish_cap':
+                hold['utc_day'] = now[:10]
+            if checkpoint.get('queue_hold') != hold:
+                text, _ = _merge_checkpoint(row['checkpoint_json'], {'queue_hold': hold})
+                held_updates.append((text, row['id']))
+
         candidates = _eligible_targets(conn, now, excluded_accounts, prepare_ahead_seconds=warm_duration,
-                                       enforce_policy=True)
+                                       enforce_policy=True, observe_hold=observe_hold)
         try:
             for row in candidates:
                 rows.append(row)
@@ -1119,14 +1222,17 @@ def claim_next_targets(
                     break
         finally:
             candidates.close()
+        conn.executemany('UPDATE publish_job_targets SET checkpoint_json=? WHERE id=?', held_updates)
         affected_jobs = set()
         for row in rows:
             current = _decode_checkpoint(row["checkpoint_json"])
             polling = row['status'] == TARGET_AWAITING_DELIVERY or 'provider_receipt' in current
+            checkpoint_patch = {'queue_hold': None} if current.get('queue_hold') else {}
             if not polling and (current.get('admission') or {}).get('mode') == PROSPECTIVE_ADMISSION_MODE:
-                text, _ = _merge_checkpoint(row["checkpoint_json"], {"readiness": {
-                    **(current.get("readiness") or {}), "ready": False, "phase": "preparing",
-                    "stage": "preparing", "reasonCode": "media_preparation_required"}})
+                checkpoint_patch['readiness'] = {**(current.get('readiness') or {}), 'ready': False,
+                    'phase': 'preparing', 'stage': 'preparing', 'reasonCode': 'media_preparation_required'}
+            if checkpoint_patch:
+                text, _ = _merge_checkpoint(row['checkpoint_json'], checkpoint_patch)
                 conn.execute("UPDATE publish_job_targets SET checkpoint_json=? WHERE id=?", (text, row["id"]))
             conn.execute(
                 """

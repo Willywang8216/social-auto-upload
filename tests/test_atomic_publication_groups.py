@@ -635,3 +635,83 @@ def test_legacy_mib_filesize_is_not_treated_as_fractional_bytes(setup):
         )
     result = setup.finalize(case)
     _assert_complete(setup, case, result)
+
+
+@pytest.mark.parametrize('platform', ['threads', 'instagram'])
+@pytest.mark.parametrize('source_name,eligible', [('SFW recorded.mp4', True), ('unlabelled.mp4', False)])
+def test_prepared_campaign_uses_verified_source_rating(setup, monkeypatch, platform, source_name, eligible):
+    destination = profiles.add_account(setup.profile.id, platform, f'{platform}-offline',
+        auth_type='oauth', config={'threadUserId': 'offline-threads', 'igUserId': 'offline-ig',
+        'accessToken': 'fixture-only'}, db_path=setup.db)
+    case = setup.make(count=1, destination=destination, source_name=source_name)
+    from PIL import Image
+    cover = setup.root / 'screenshot01.jpg'
+    Image.new('RGB', (640, 480), (100, 150, 200)).save(cover)
+    campaigns.add_campaign_artifact(case.campaign.id, artifact_kind='screenshot',
+        source_file_record_id=case.fid, local_path=str(cover), metadata={
+            'role': 'cover', 'source_video': str(case.source),
+            'sha256': media_integrity.sha256_file(cover), 'size_bytes': cover.stat().st_size,
+            'origin_source_sha256': media_integrity.sha256_file(case.source),
+        }, db_path=setup.db)
+    queued = setup.finalize(case, options={'sfwFlag': 'sfw'})
+    job = jobs.get_job(queued['jobs'][0]['id'], db_path=setup.db)
+    target, = jobs.list_targets(job.id, db_path=setup.db)
+    assert jobs._payload_rating(job.payload) == 'nsfw'  # final path has no SFW tag
+    assert bool(target.checkpoint['admission']['verified_sfw_artifacts']) is eligible
+    assert not jobs._media_allowed(job.payload, target.file_ref, {})
+    with campaigns._connect(setup.db) as conn, conn:
+        conn.execute("UPDATE campaigns SET status='publishing' WHERE id=?", (case.campaign.id,))
+    monkeypatch.setattr(jobs, '_now_iso', lambda: '2035-01-02T12:01:00')
+    claimed = jobs.claim_next_targets(db_path=setup.db)
+    if eligible:
+        assert [item.id for item in claimed] == [target.id]
+        assert jobs.dispatch_hold(claimed[0], platform, job.payload, db_path=setup.db) is None
+        tampered = copy.deepcopy(job.payload)
+        tampered['artifacts'][0]['metadata']['sha256'] = 'a' * 64
+        assert jobs.dispatch_hold(claimed[0], platform, tampered, db_path=setup.db)
+    else:
+        assert claimed == []
+        held = jobs.get_target(target.id, db_path=setup.db)
+        assert held.to_dict()['readiness']['reasonCode'] == 'media_classification_required'
+        assert held.attempts == 0
+
+
+@pytest.mark.parametrize('saved', [False, True])
+def test_image_generation_inherits_explicit_source_filename_not_normalized_output(setup, monkeypatch, saved):
+    from PIL import Image
+    from myUtils import video_artifacts
+    destination = profiles.add_account(setup.profile.id, 'instagram', 'offline-image',
+        auth_type='oauth', config={'igUserId': 'offline-ig', 'accessToken': 'fixture-only'}, db_path=setup.db)
+    source = setup.root / 'random-stored-name.png'
+    Image.new('RGB', (640, 640), (20, 130, 180)).save(source)
+    with campaigns._connect(setup.db) as conn, conn:
+        file_id = conn.execute("INSERT INTO file_records(filename,file_path,filesize,size_bytes) VALUES(?,?,?,?)",
+            ('Tutorial__sfw.png', str(source), source.stat().st_size, source.stat().st_size)).lastrowid
+    media = media_groups.create_media_group('Exact offline image', db_path=setup.db)
+    media_groups.add_media_group_item(media.id, file_id, role='image', db_path=setup.db)
+    draft = {'message': 'Exact approved image caption.'}
+    campaign = campaigns.create_campaign(setup.profile.id, media.id, status='prepared' if saved else 'preparing',
+        selected_account_ids=[destination.id], metadata={campaigns.PREP_REQUEST_KEY: {
+            'accountDrafts': {str(destination.id): draft}, 'schedule': {'startAt': NOW.isoformat() + 'Z'},
+        }}, db_path=setup.db)
+    from myUtils import media_pipeline
+    monkeypatch.setattr(media_pipeline, 'build_campaign_workspace', lambda *_: setup.root / 'generated')
+    video_artifacts.prepare_and_register_images(campaign_id=campaign.id, selected_platforms={'instagram'},
+        images=[{'media_file': {'file_record_id': file_id}, 'source_path': source, 'publish_path': source}],
+        request_data={}, upload_to_remote=False, db_path=setup.db)
+    if saved:
+        campaigns.add_campaign_post(campaign.id, 'instagram', account_ids=[destination.id],
+            draft=draft, status='ready', db_path=setup.db)
+        queued = groups.publish_saved_campaign(campaign, db_path=setup.db,
+            load_media_files=po._load_media_group_files_via_callback,
+            artifact_payloads_for_platform=lambda values, _platform: values,
+            job_to_payload=lambda job: job.to_dict(), now_fn=lambda: NOW)
+    else:
+        queued = setup.finalize(SimpleNamespace(campaign=campaign, account=destination, profile=setup.profile,
+            media=media, draft=draft))
+    job = jobs.get_job(queued['jobs'][0]['id'], db_path=setup.db)
+    target, = jobs.list_targets(job.id, db_path=setup.db)
+    assert Path(job.payload['artifacts'][0]['local_path']).name == 'image1of1.jpg'
+    assert job.payload['draft'] == draft and target.account_ref == f'account:{destination.id}'
+    assert not jobs._media_allowed(job.payload, target.file_ref, {})
+    assert jobs._media_allowed(job.payload, target.file_ref, target.checkpoint)

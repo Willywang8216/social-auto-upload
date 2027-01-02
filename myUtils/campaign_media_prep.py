@@ -732,6 +732,7 @@ def prepare_campaign_media_artifacts(
                     pending_rows.append({"source_file_record_id": media_file["file_record_id"],
                         "artifact_kind": "screenshot", "local_path": str(shot_path), "public_url": public_shot_url,
                         "metadata": {"role": "cover", "source_video": str(screenshot_source),
+                                     "origin_source_sha256": source_sha,
                                      "sha256": media_compliance.sha256_file(shot_path),
                                      "size_bytes": shot_path.stat().st_size}})
             except Exception as exc:  # noqa: BLE001
